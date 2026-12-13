@@ -1,4 +1,5 @@
 #include <Geode/Geode.hpp>
+#include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/CCKeyboardDispatcher.hpp>
 #include <Geode/ui/Popup.hpp>
@@ -298,7 +299,7 @@ public:
 };
 
 // ============================================================================
-// 3. DEKODERY MAKR MEGA HACK: GDR2, GDR1 (MSGPACK), MHR, MHR.JSON
+// 3. DEKODERY MAKR MEGA HACK: GDR2, GDR1 (MSGPACK), MHR, JSON, TXT
 // ============================================================================
 
 class BinaryGDR2Reader {
@@ -357,7 +358,8 @@ private:
         return true;
     }
 
-    bool testStreamLayout(
+    // Tryb A: delta spakowana w jednym varincie razem z bitami flag
+    bool testPackedVarintLayout(
         size_t startPos,
         uint64_t count,
         int bitMode,
@@ -367,7 +369,7 @@ private:
         std::vector<MacroAction>& outActions,
         double& outScore
     ) {
-        if (count < 2 || count > 2000000) return false;
+        if (count < 1 || count > 2000000) return false;
 
         size_t pos = startPos;
         std::vector<MacroAction> candidate;
@@ -375,7 +377,6 @@ private:
 
         uint64_t currentFrame = 0;
         int downCount = 0;
-        int upCount = 0;
 
         for (uint64_t i = 0; i < count; ++i) {
             uint64_t packed = 0;
@@ -429,10 +430,8 @@ private:
             if (delta > 50000000ULL) return false;
             currentFrame += delta;
 
-            if (btn == 1) {
+            if (btn == 0 || btn == 1) {
                 if (down) downCount++;
-                else upCount++;
-
                 MacroAction act;
                 act.frame = static_cast<int>(currentFrame);
                 act.time = static_cast<double>(currentFrame) / fps;
@@ -442,18 +441,102 @@ private:
             }
         }
 
-        if (downCount == 0 || candidate.size() < 2) return false;
-        if (std::abs(downCount - upCount) > 2) return false;
+        if (downCount == 0 || candidate.empty()) return false;
 
         double lastTime = candidate.back().time;
-        if (headerDuration > 0.15f) {
-            if (lastTime > static_cast<double>(headerDuration) + 2.5) return false;
-            if (lastTime < static_cast<double>(headerDuration) * 0.20) return false;
+        if (headerDuration > 0.25f) {
+            if (lastTime > static_cast<double>(headerDuration) + 4.0) return false;
+            if (lastTime < static_cast<double>(headerDuration) * 0.10) return false;
         }
 
         double score = 100.0;
-        if (pos == m_buf.size()) score += 50.0;
-        if (headerDuration > 0.15f) {
+        if (pos == m_buf.size()) score += 60.0;
+        if (headerDuration > 0.25f) {
+            score -= std::abs(lastTime - static_cast<double>(headerDuration));
+        }
+
+        outActions = std::move(candidate);
+        outScore = score;
+        return true;
+    }
+
+    // Tryb B: 1 bajt flag + osobny varint frame_delta (format GDR2 v2.1+)
+    bool testByteFlagsLayout(
+        size_t startPos,
+        uint64_t count,
+        int flagMode,
+        size_t extraBytes,
+        double fps,
+        float headerDuration,
+        std::vector<MacroAction>& outActions,
+        double& outScore
+    ) {
+        if (count < 1 || count > 2000000) return false;
+
+        size_t pos = startPos;
+        std::vector<MacroAction> candidate;
+        candidate.reserve(static_cast<size_t>(count));
+
+        uint64_t currentFrame = 0;
+        int downCount = 0;
+
+        for (uint64_t i = 0; i < count; ++i) {
+            if (pos >= m_buf.size()) return false;
+            uint8_t flags = m_buf[pos++];
+
+            uint64_t delta = 0;
+            int shift = 0;
+            while (true) {
+                if (pos >= m_buf.size()) return false;
+                uint8_t b = m_buf[pos++];
+                delta |= static_cast<uint64_t>(b & 0x7F) << shift;
+                if ((b & 0x80) == 0) break;
+                shift += 7;
+                if (shift > 63) return false;
+            }
+
+            if (pos + extraBytes > m_buf.size()) return false;
+            pos += extraBytes;
+
+            if (delta > 50000000ULL) return false;
+            currentFrame += delta;
+
+            bool down = false;
+            bool isP2 = false;
+            uint8_t btn = 1;
+
+            if (flagMode == 0) {
+                down = (flags & 1) != 0;
+                isP2 = ((flags >> 1) & 1) != 0;
+                btn = (flags >> 2) & 3;
+            } else {
+                down = (flags & 1) != 0;
+                btn = (flags >> 1) & 3;
+                isP2 = ((flags >> 3) & 1) != 0;
+            }
+
+            if (btn == 0 || btn == 1) {
+                if (down) downCount++;
+                MacroAction act;
+                act.frame = static_cast<int>(currentFrame);
+                act.time = static_cast<double>(currentFrame) / fps;
+                act.down = down;
+                act.player2 = isP2;
+                candidate.push_back(act);
+            }
+        }
+
+        if (downCount == 0 || candidate.empty()) return false;
+
+        double lastTime = candidate.back().time;
+        if (headerDuration > 0.25f) {
+            if (lastTime > static_cast<double>(headerDuration) + 4.0) return false;
+            if (lastTime < static_cast<double>(headerDuration) * 0.10) return false;
+        }
+
+        double score = 105.0;
+        if (pos == m_buf.size()) score += 60.0;
+        if (headerDuration > 0.25f) {
             score -= std::abs(lastTime - static_cast<double>(headerDuration));
         }
 
@@ -568,7 +651,18 @@ public:
                 for (int bitMode = 0; bitMode <= 3; ++bitMode) {
                     std::vector<MacroAction> actions;
                     double score = 0.0;
-                    if (testStreamLayout(streamStart, inputCount, bitMode, extra, fpsInOut, duration, actions, score)) {
+                    if (testPackedVarintLayout(streamStart, inputCount, bitMode, extra, fpsInOut, duration, actions, score)) {
+                        if (score > bestScore) {
+                            bestScore = score;
+                            bestActions = std::move(actions);
+                            foundBest = true;
+                        }
+                    }
+                }
+                for (int flagMode = 0; flagMode <= 1; ++flagMode) {
+                    std::vector<MacroAction> actions;
+                    double score = 0.0;
+                    if (testByteFlagsLayout(streamStart, inputCount, flagMode, extra, fpsInOut, duration, actions, score)) {
                         if (score > bestScore) {
                             bestScore = score;
                             bestActions = std::move(actions);
@@ -763,7 +857,7 @@ public:
                 double f = 0.0;
                 if (readNumber(f) && f > 0.0) fpsInOut = f;
                 else return false;
-            } else if (key == "inputs") {
+            } else if (key == "inputs" || key == "actions") {
                 size_t arrLen = 0;
                 if (!readArrayHeader(arrLen)) return false;
                 for (size_t j = 0; j < arrLen; ++j) {
@@ -774,21 +868,21 @@ public:
                     for (size_t k = 0; k < entryFields; ++k) {
                         std::string fKey;
                         if (!readString(fKey)) return false;
-                        if (fKey == "frame") {
+                        if (fKey == "frame" || fKey == "f") {
                             int64_t fr = 0;
                             if (!readInt(fr)) return false;
                             act.frame = static_cast<int>(fr);
-                        } else if (fKey == "down") {
+                        } else if (fKey == "down" || fKey == "hold") {
                             if (!readBool(act.down)) return false;
                         } else if (fKey == "2p" || fKey == "player2") {
                             if (!readBool(act.player2)) return false;
-                        } else if (fKey == "btn") {
+                        } else if (fKey == "btn" || fKey == "button") {
                             if (!readInt(btn)) return false;
                         } else {
                             if (!skipValue()) return false;
                         }
                     }
-                    if (btn == 1) outActions.push_back(act);
+                    if (btn == 0 || btn == 1) outActions.push_back(act);
                 }
             } else {
                 if (!skipValue()) return false;
@@ -953,7 +1047,7 @@ public:
                 int btn = 1;
                 if (item.contains("btn")) btn = item["btn"].asInt().unwrapOr(1);
                 else if (item.contains("button")) btn = item["button"].asInt().unwrapOr(1);
-                if (btn != 1) continue;
+                if (btn != 0 && btn != 1) continue;
 
                 MacroAction act;
                 if (item.contains("frame")) act.frame = item["frame"].asInt().unwrapOr(0);
@@ -988,7 +1082,44 @@ public:
             return true;
         }
 
-        outError = "Wybierz plik makra z Mega Hacka (.gdr2, .gdr, .mhr lub .json).";
+        // 5. Format tekstowy (.txt: "frame down [p2]")
+        {
+            std::istringstream iss(content);
+            std::string line;
+            bool firstLine = true;
+            while (std::getline(iss, line)) {
+                if (line.empty()) continue;
+                std::istringstream ls(line);
+                int f = 0, d = 0, p2 = 0;
+                if (ls >> f) {
+                    if (!(ls >> d)) {
+                        if (firstLine && f >= 30 && f <= 20000) {
+                            fpsInOut = static_cast<double>(f);
+                        }
+                        firstLine = false;
+                        continue;
+                    }
+                    ls >> p2;
+                    MacroAction act;
+                    act.frame = f;
+                    act.time = static_cast<double>(f) / fpsInOut;
+                    act.down = (d != 0);
+                    act.player2 = (p2 != 0);
+                    outActions.push_back(act);
+                }
+                firstLine = false;
+            }
+            if (!outActions.empty()) {
+                outFormat = "TXT";
+                std::sort(outActions.begin(), outActions.end(), [](const MacroAction& a, const MacroAction& b) {
+                    if (a.frame != b.frame) return a.frame < b.frame;
+                    return a.down && !b.down;
+                });
+                return true;
+            }
+        }
+
+        outError = "Nieobslugiwany format makra (uzyj .gdr2, .gdr, .mhr, .json lub .txt).";
         return false;
     }
 
@@ -1212,7 +1343,7 @@ public:
 };
 
 // ============================================================================
-// 5. PASEK ZAKRESÓW TRUDNOŚCI W PRAWYM GÓRNYM ROGU (HUD)
+// 5. PASEK ZAKRESÓW TRUDNOŚCI + STATUS MAKRA W PRAWYM GÓRNYM ROGU (HUD)
 // ============================================================================
 
 class CounterHUD : public CCNode {
@@ -1223,6 +1354,7 @@ private:
     std::vector<CCLabelBMFont*> m_nameLabels;
     std::vector<CCLabelBMFont*> m_countLabels;
     std::vector<CCSprite*> m_glowSprites;
+    CCLabelBMFont* m_macroStatusLabel = nullptr;
     int m_lastHighlightedIdx = -1;
 
 public:
@@ -1296,6 +1428,28 @@ public:
             m_countLabels.push_back(countLbl);
             m_glowSprites.push_back(glow);
         }
+
+        float bottomY = -static_cast<float>(m_tiers.size()) * rowSpacing - 4.f;
+        m_macroStatusLabel = CCLabelBMFont::create("Makro: BRAK", "chatFont.fnt");
+        m_macroStatusLabel->setAnchorPoint({1.f, 0.5f});
+        m_macroStatusLabel->setPosition({0.f, bottomY});
+        m_macroStatusLabel->setScale(0.55f);
+        m_macroStatusLabel->setColor({180, 180, 180});
+        this->addChild(m_macroStatusLabel, 3);
+    }
+
+    void updateMacroStatus(size_t executed, size_t total, bool active) {
+        if (!m_macroStatusLabel) return;
+        if (total == 0) {
+            m_macroStatusLabel->setString("Makro: BRAK (INS)");
+            m_macroStatusLabel->setColor({180, 180, 180});
+        } else if (!active) {
+            m_macroStatusLabel->setString(fmt::format("Makro: PAUZA ({})", total).c_str());
+            m_macroStatusLabel->setColor({255, 210, 100});
+        } else {
+            m_macroStatusLabel->setString(fmt::format("Makro: ON ({}/{})", executed, total).c_str());
+            m_macroStatusLabel->setColor({115, 245, 130});
+        }
     }
 
     void registerAction(double window60Hz) {
@@ -1349,7 +1503,7 @@ public:
 };
 
 // ============================================================================
-// 6. RYSOWANIE ZNACZNIKÓW (OKRĄG = KLIK, ROMB = PUSZCZENIE), DŹWIĘKI I HOOKI
+// 6. RYSOWANIE ZNACZNIKÓW (OKRĄG = KLIK, ROMB = PUSZCZENIE), DŹWIĘKI I KONTROLER
 // ============================================================================
 
 static void playNanGDClickSound(double window60Hz, bool cbfEnabled) {
@@ -1429,140 +1583,69 @@ static void spawnActionIndicator(CCNode* parentLayer, CCPoint pos, double window
     parentLayer->addChild(container);
 }
 
-class $modify(FWCPlayLayer, PlayLayer) {
-    struct Fields {
-        CounterHUD* m_hud = nullptr;
-        CCNode* m_worldOverlay = nullptr;
+class PlaybackController {
+public:
+    CounterHUD* hud = nullptr;
+    CCNode* worldOverlay = nullptr;
 
-        double m_stepAccumulator = 0.0;
-        uint64_t m_simTick = 0;
-        size_t m_macroCursor = 0;
-        size_t m_analyzedCursor = 0;
+    double stepAccumulator = 0.0;
+    uint64_t simTick = 0;
+    size_t macroCursor = 0;
+    size_t analyzedCursor = 0;
+    bool simInternalCall = false;
 
-        bool m_simInternalCall = false;
-    };
-
-    void setSimInternal(bool internal) {
-        m_fields->m_simInternalCall = internal;
+    static PlaybackController& get() {
+        static PlaybackController instance;
+        return instance;
     }
 
-    void refreshHudLayout() {
-        if (m_fields->m_hud) {
-            m_fields->m_hud->rebuildLayout(ModSettings::get().cbfEnabled);
+    void refreshHud() {
+        auto& settings = ModSettings::get();
+        if (hud) {
+            hud->rebuildLayout(settings.cbfEnabled);
+            hud->updateMacroStatus(macroCursor, settings.loadedActions.size(), settings.autoPlayMacro);
         }
     }
 
-    void resetPlaybackState() {
-        m_fields->m_stepAccumulator = 0.0;
-        m_fields->m_simTick = 0;
-        m_fields->m_macroCursor = 0;
-        m_fields->m_analyzedCursor = 0;
+    void reset(GJBaseGameLayer* gameLayer) {
+        stepAccumulator = 0.0;
+        simTick = 0;
+        macroCursor = 0;
+        analyzedCursor = 0;
 
-        this->handleButton(false, 1, true);
-        this->handleButton(false, 1, false);
+        if (gameLayer) {
+            gameLayer->handleButton(false, 1, true);
+            gameLayer->handleButton(false, 1, false);
+        }
 
-        for (auto& item : ModSettings::get().analyzedActions) {
+        auto& settings = ModSettings::get();
+        for (auto& item : settings.analyzedActions) {
             item.triggered = false;
         }
 
-        if (m_fields->m_hud) {
-            m_fields->m_hud->resetCounts();
+        if (hud) {
+            hud->resetCounts();
+            hud->updateMacroStatus(0, settings.loadedActions.size(), settings.autoPlayMacro);
         }
-        if (m_fields->m_worldOverlay) {
-            m_fields->m_worldOverlay->removeAllChildren();
-        }
-    }
-
-    void stepSinglePhysicsTick() {
-        auto& settings = ModSettings::get();
-        constexpr double physStep = 1.0 / 240.0;
-        double simTime = static_cast<double>(m_fields->m_simTick) * physStep;
-
-        if (settings.autoPlayMacro && !settings.loadedActions.empty()) {
-            while (m_fields->m_macroCursor < settings.loadedActions.size() &&
-                   settings.loadedActions[m_fields->m_macroCursor].time <= simTime + 1e-7) {
-                const auto& act = settings.loadedActions[m_fields->m_macroCursor];
-                this->handleButton(act.down, 1, !act.player2);
-                m_fields->m_macroCursor++;
-            }
-        }
-
-        if (settings.hasAnalysis && !settings.analyzedActions.empty()) {
-            while (m_fields->m_analyzedCursor < settings.analyzedActions.size() &&
-                   settings.analyzedActions[m_fields->m_analyzedCursor].time <= simTime + 1e-7) {
-                auto& item = settings.analyzedActions[m_fields->m_analyzedCursor];
-                if (!item.triggered && item.valid) {
-                    item.triggered = true;
-
-                    if (m_fields->m_hud) {
-                        m_fields->m_hud->registerAction(item.window60Hz);
-                    }
-
-                    playNanGDClickSound(item.window60Hz, settings.cbfEnabled);
-
-                    if (settings.showWorldRings && m_fields->m_worldOverlay) {
-                        CCPoint renderPos = m_player1 ? m_player1->getPosition() : item.worldPos;
-                        spawnActionIndicator(
-                            m_fields->m_worldOverlay,
-                            renderPos,
-                            item.window60Hz,
-                            settings.cbfEnabled,
-                            item.isRelease
-                        );
-                    }
-                }
-                m_fields->m_analyzedCursor++;
-            }
-        }
-
-        m_fields->m_simInternalCall = true;
-        PlayLayer::update(static_cast<float>(physStep));
-        m_fields->m_simInternalCall = false;
-
-        m_fields->m_simTick++;
-    }
-
-    bool init(GJGameLevel* level, bool dontCreateObjects) {
-        if (!PlayLayer::init(level, dontCreateObjects)) return false;
-
-        ModSettings::get().loadFromSaved();
-        ModSettings::get().isAnalysisScreenOpen = false;
-
-        auto hud = CounterHUD::create();
-        hud->setID("frame-window-hud");
-        this->addChild(hud);
-        m_fields->m_hud = hud;
-
-        auto overlay = CCNode::create();
-        overlay->setID("frame-window-world-overlay");
-        overlay->setZOrder(999);
-        if (m_objectLayer) {
-            m_objectLayer->addChild(overlay);
-        }
-        m_fields->m_worldOverlay = overlay;
-
-        if (LevelCacheManager::restoreSavedForLevel(this)) {
-            hud->rebuildLayout(ModSettings::get().cbfEnabled);
-        } else {
-            ModSettings::get().hasAnalysis = false;
-            ModSettings::get().analyzedActions.clear();
-        }
-
-        resetPlaybackState();
-        return true;
-    }
-
-    void resetLevel() {
-        PlayLayer::resetLevel();
-
-        if (!m_fields->m_simInternalCall) {
-            resetPlaybackState();
+        if (worldOverlay) {
+            worldOverlay->removeAllChildren();
         }
     }
+};
 
+class $modify(FWCBaseGameLayer, GJBaseGameLayer) {
     void update(float dt) {
-        if (m_fields->m_simInternalCall) {
-            PlayLayer::update(dt);
+        auto& ctrl = PlaybackController::get();
+        auto pl = PlayLayer::get();
+
+        // Obslugujemy wylacznie aktywny PlayLayer (nie edytor)
+        if (!pl || static_cast<GJBaseGameLayer*>(pl) != this) {
+            GJBaseGameLayer::update(dt);
+            return;
+        }
+
+        if (ctrl.simInternalCall) {
+            GJBaseGameLayer::update(dt);
             return;
         }
 
@@ -1571,9 +1654,16 @@ class $modify(FWCPlayLayer, PlayLayer) {
             return;
         }
 
-        bool dead = (m_player1 && m_player1->m_isDead) || (m_player2 && m_player2->m_isDead);
-        if (dead || m_hasCompletedLevel) {
-            PlayLayer::update(dt);
+        // Czekamy az poziom faktycznie wystartuje (po animacji wejscia)
+        if (!this->m_started) {
+            GJBaseGameLayer::update(dt);
+            return;
+        }
+
+        bool dead = (this->m_player1 && this->m_player1->m_isDead) ||
+                    (this->m_player2 && this->m_player2->m_isDead);
+        if (dead || pl->m_hasCompletedLevel) {
+            GJBaseGameLayer::update(dt);
             return;
         }
 
@@ -1581,22 +1671,132 @@ class $modify(FWCPlayLayer, PlayLayer) {
                        (settings.hasAnalysis && !settings.analyzedActions.empty());
 
         if (!hasWork) {
-            PlayLayer::update(dt);
+            if (ctrl.hud) {
+                ctrl.hud->updateMacroStatus(0, settings.loadedActions.size(), settings.autoPlayMacro);
+            }
+            GJBaseGameLayer::update(dt);
             return;
         }
 
         constexpr double physStep = 1.0 / 240.0;
         double clampedDt = std::min(static_cast<double>(dt), 0.05);
-        m_fields->m_stepAccumulator += clampedDt;
+        ctrl.stepAccumulator += clampedDt;
 
-        while (m_fields->m_stepAccumulator >= physStep - 1e-8) {
-            stepSinglePhysicsTick();
-            m_fields->m_stepAccumulator -= physStep;
+        while (ctrl.stepAccumulator >= physStep - 1e-8) {
+            double simTime = static_cast<double>(ctrl.simTick) * physStep;
 
-            if ((m_player1 && m_player1->m_isDead) || (m_player2 && m_player2->m_isDead) || m_hasCompletedLevel) {
+            // 1. Wykonanie klikniecia / puszczenia makra PRZED krokiem fizyki
+            if (settings.autoPlayMacro && !settings.loadedActions.empty()) {
+                while (ctrl.macroCursor < settings.loadedActions.size() &&
+                       settings.loadedActions[ctrl.macroCursor].time <= simTime + 1e-7) {
+                    const auto& act = settings.loadedActions[ctrl.macroCursor];
+                    this->handleButton(act.down, 1, !act.player2);
+                    ctrl.macroCursor++;
+                }
+                if (ctrl.hud) {
+                    ctrl.hud->updateMacroStatus(ctrl.macroCursor, settings.loadedActions.size(), true);
+                }
+            }
+
+            // 2. Wyzwalanie okregow / rombow z liczba klatek przezycia
+            if (settings.hasAnalysis && !settings.analyzedActions.empty()) {
+                while (ctrl.analyzedCursor < settings.analyzedActions.size() &&
+                       settings.analyzedActions[ctrl.analyzedCursor].time <= simTime + 1e-7) {
+                    auto& item = settings.analyzedActions[ctrl.analyzedCursor];
+                    if (!item.triggered && item.valid) {
+                        item.triggered = true;
+
+                        if (ctrl.hud) {
+                            ctrl.hud->registerAction(item.window60Hz);
+                        }
+
+                        playNanGDClickSound(item.window60Hz, settings.cbfEnabled);
+
+                        if (settings.showWorldRings && ctrl.worldOverlay) {
+                            CCPoint renderPos = this->m_player1 ? this->m_player1->getPosition() : item.worldPos;
+                            spawnActionIndicator(
+                                ctrl.worldOverlay,
+                                renderPos,
+                                item.window60Hz,
+                                settings.cbfEnabled,
+                                item.isRelease
+                            );
+                        }
+                    }
+                    ctrl.analyzedCursor++;
+                }
+            }
+
+            // 3. Dokladny krok fizyki 1/240s
+            ctrl.simInternalCall = true;
+            GJBaseGameLayer::update(static_cast<float>(physStep));
+            ctrl.simInternalCall = false;
+
+            ctrl.stepAccumulator -= physStep;
+            ctrl.simTick++;
+
+            if ((this->m_player1 && this->m_player1->m_isDead) ||
+                (this->m_player2 && this->m_player2->m_isDead) ||
+                pl->m_hasCompletedLevel) {
                 break;
             }
         }
+    }
+};
+
+class $modify(FWCPlayLayer, PlayLayer) {
+    bool init(GJGameLevel* level, bool dontCreateObjects) {
+        if (!PlayLayer::init(level, dontCreateObjects)) return false;
+
+        auto& settings = ModSettings::get();
+        settings.loadFromSaved();
+        settings.isAnalysisScreenOpen = false;
+
+        auto& ctrl = PlaybackController::get();
+
+        auto hud = CounterHUD::create();
+        hud->setID("frame-window-hud");
+        this->addChild(hud);
+        ctrl.hud = hud;
+
+        auto overlay = CCNode::create();
+        overlay->setID("frame-window-world-overlay");
+        overlay->setZOrder(999);
+        if (m_objectLayer) {
+            m_objectLayer->addChild(overlay);
+        }
+        ctrl.worldOverlay = overlay;
+
+        if (LevelCacheManager::restoreSavedForLevel(this)) {
+            hud->rebuildLayout(settings.cbfEnabled);
+        } else {
+            settings.hasAnalysis = false;
+            settings.analyzedActions.clear();
+            // Jesli uzytkownik ma zapisana sciezke do makra, ladujemy je automatycznie
+            if (!settings.macroPath.empty() && settings.loadedActions.empty()) {
+                std::string err, fmtName;
+                MacroAnalyzer::loadMacroFile(settings.macroPath, settings.macroFPS, settings.loadedActions, fmtName, err);
+                settings.detectedFormat = fmtName;
+            }
+        }
+
+        ctrl.reset(this);
+        return true;
+    }
+
+    void resetLevel() {
+        PlayLayer::resetLevel();
+
+        if (!PlaybackController::get().simInternalCall) {
+            PlaybackController::get().reset(this);
+        }
+    }
+
+    void onQuit() {
+        auto& ctrl = PlaybackController::get();
+        ctrl.hud = nullptr;
+        ctrl.worldOverlay = nullptr;
+        PlayLayer::onQuit();
     }
 };
 
@@ -1832,7 +2032,7 @@ public:
             this->removeFromParent();
             return;
         }
-        auto fwcPL = static_cast<FWCPlayLayer*>(pl);
+        auto& ctrl = PlaybackController::get();
         auto& settings = ModSettings::get();
 
         if (m_initStage == 0) {
@@ -1842,7 +2042,7 @@ public:
 
         if (m_initStage == 1) {
             unpausePlayLayerIfNeeded();
-            fwcPL->setSimInternal(true);
+            ctrl.simInternalCall = true;
 
             m_workingActions = MacroAnalyzer::collectBaseActions(pl, settings.loadedActions);
             m_evalCursor = 0;
@@ -1851,7 +2051,7 @@ public:
             pl->handleButton(false, 1, true);
             pl->handleButton(false, 1, false);
             pl->resetLevel();
-            fwcPL->setSimInternal(false);
+            ctrl.simInternalCall = false;
 
             size_t total = std::min(m_workingActions.size(), settings.loadedActions.size());
             if (total == 0) {
@@ -1869,7 +2069,7 @@ public:
         size_t processedThisFrame = 0;
         auto frameStart = std::chrono::steady_clock::now();
 
-        fwcPL->setSimInternal(true);
+        ctrl.simInternalCall = true;
         while (m_evalCursor < total && processedThisFrame < maxPerFrame) {
             size_t k = m_evalCursor;
             double nextActTime = (k + 1 < total)
@@ -1904,7 +2104,7 @@ public:
             pl->handleButton(false, 1, true);
             pl->handleButton(false, 1, false);
             pl->resetLevel();
-            fwcPL->setSimInternal(false);
+            ctrl.simInternalCall = false;
 
             size_t validCount = 0;
             for (const auto& item : m_workingActions) {
@@ -1914,11 +2114,11 @@ public:
             settings.analyzedActions = m_workingActions;
             settings.hasAnalysis = !settings.analyzedActions.empty();
             LevelCacheManager::saveCompletedLevelAnalysis(pl);
-            fwcPL->refreshHudLayout();
+            ctrl.refreshHud();
 
             finishUI(validCount, settings.analyzedActions.size(), settings.hasAnalysis);
         } else {
-            fwcPL->setSimInternal(false);
+            ctrl.simInternalCall = false;
         }
     }
 
@@ -1991,7 +2191,7 @@ public:
 
         auto pl = PlayLayer::get();
         if (pl) {
-            static_cast<FWCPlayLayer*>(pl)->setSimInternal(false);
+            PlaybackController::get().simInternalCall = false;
             unpausePlayLayerIfNeeded();
         }
 
@@ -2010,9 +2210,8 @@ public:
 
         auto pl = PlayLayer::get();
         if (pl) {
-            auto fwcPL = static_cast<FWCPlayLayer*>(pl);
-            fwcPL->setSimInternal(false);
-            fwcPL->refreshHudLayout();
+            PlaybackController::get().simInternalCall = false;
+            PlaybackController::get().refreshHud();
             unpausePlayLayerIfNeeded();
         }
 
@@ -2029,7 +2228,7 @@ public:
 
         auto pl = PlayLayer::get();
         if (pl) {
-            static_cast<FWCPlayLayer*>(pl)->setSimInternal(false);
+            PlaybackController::get().simInternalCall = false;
             unpausePlayLayerIfNeeded();
         }
 
@@ -2071,7 +2270,7 @@ public:
 
 protected:
     bool init() override {
-        if (!Popup::init(425.f, 310.f)) return false;
+        if (!Popup::init(435.f, 315.f)) return false;
 
         PlatformToolbox::showCursor();
         this->setTitle("Frame Window Counter");
@@ -2166,38 +2365,43 @@ protected:
 
         m_cacheInfoLabel = CCLabelBMFont::create("", "goldFont.fnt");
         m_cacheInfoLabel->setScale(0.40f);
-        m_cacheInfoLabel->setPosition({cx, 84.f});
+        m_cacheInfoLabel->setPosition({cx, 88.f});
         m_mainLayer->addChild(m_cacheInfoLabel);
 
         m_keybindLabel = CCLabelBMFont::create("Klawisz GUI: INSERT", "bigFont.fnt");
         m_keybindLabel->setScale(0.36f);
         m_keybindLabel->setAnchorPoint({0.f, 0.5f});
-        m_keybindLabel->setPosition({22.f, 62.f});
+        m_keybindLabel->setPosition({22.f, 66.f});
         m_mainLayer->addChild(m_keybindLabel);
 
         auto keySpr = ButtonSprite::create("Zmien klawisz", "goldFont.fnt", "GJ_button_05.png", 0.52f);
         auto keyBtn = CCMenuItemSpriteExtra::create(keySpr, this, menu_selector(ModPopup::onChangeKeybind));
-        keyBtn->setPosition({330.f, 62.f});
+        keyBtn->setPosition({335.f, 66.f});
         m_buttonMenu->addChild(keyBtn);
 
         size_t savedValidCount = 0;
         bool hasCache = LevelCacheManager::hasSavedForLevel(PlayLayer::get(), &savedValidCount);
 
-        auto analyzeSpr = ButtonSprite::create("Analizuj Makro na Poziomie", "goldFont.fnt", "GJ_button_01.png", 0.66f);
+        auto playNowSpr = ButtonSprite::create("Odtworz Teraz", "goldFont.fnt", "GJ_button_04.png", 0.58f);
+        auto playNowBtn = CCMenuItemSpriteExtra::create(playNowSpr, this, menu_selector(ModPopup::onPlayMacroNow));
+        playNowBtn->setPosition({hasCache ? 75.f : 95.f, 24.f});
+        m_buttonMenu->addChild(playNowBtn);
+
+        auto analyzeSpr = ButtonSprite::create("Analizuj Makro", "goldFont.fnt", "GJ_button_01.png", 0.62f);
         auto analyzeBtn = CCMenuItemSpriteExtra::create(analyzeSpr, this, menu_selector(ModPopup::onAnalyzeMacro));
-        analyzeBtn->setPosition({hasCache ? (cx - 78.f) : cx, 24.f});
+        analyzeBtn->setPosition({hasCache ? 215.f : 285.f, 24.f});
         m_buttonMenu->addChild(analyzeBtn);
 
         if (hasCache) {
-            auto loadCacheSpr = ButtonSprite::create("Uzyj zapisanej", "goldFont.fnt", "GJ_button_04.png", 0.62f);
+            auto loadCacheSpr = ButtonSprite::create("Zapisana", "goldFont.fnt", "GJ_button_04.png", 0.58f);
             auto loadCacheBtn = CCMenuItemSpriteExtra::create(loadCacheSpr, this, menu_selector(ModPopup::onLoadSavedCache));
-            loadCacheBtn->setPosition({cx + 122.f, 24.f});
+            loadCacheBtn->setPosition({355.f, 24.f});
             m_buttonMenu->addChild(loadCacheBtn);
         }
 
         m_statusLabel = CCLabelBMFont::create("", "chatFont.fnt");
         m_statusLabel->setScale(0.54f);
-        m_statusLabel->setPosition({cx, 44.f});
+        m_statusLabel->setPosition({cx, 46.f});
         m_mainLayer->addChild(m_statusLabel);
 
         if (!settings.macroPath.empty()) {
@@ -2213,6 +2417,10 @@ protected:
                     fmt::format("[{}] Wczytano {} klikniec ({} FPS)!", fmtName, clickCount, static_cast<int>(std::round(fps))).c_str()
                 );
                 m_statusLabel->setColor({115, 245, 130});
+                PlaybackController::get().refreshHud();
+            } else {
+                m_statusLabel->setString(err.c_str());
+                m_statusLabel->setColor({255, 100, 100});
             }
         }
 
@@ -2267,6 +2475,7 @@ protected:
             std::string err, fmtName;
             MacroAnalyzer::loadMacroFile(settings.macroPath, settings.macroFPS, settings.loadedActions, fmtName, err);
             settings.detectedFormat = fmtName;
+            PlaybackController::get().refreshHud();
         }
         settings.save();
     }
@@ -2275,7 +2484,7 @@ protected:
         file::FilePickOptions options;
         options.filters.push_back({
             "Makra Mega Hack",
-            {"*.gdr2", "*.gdr", "*.mhr", "*.json", "*.*"}
+            {"*.gdr2", "*.gdr", "*.mhr", "*.json", "*.txt", "*.*"}
         });
 
         Ref<ModPopup> self = this;
@@ -2305,13 +2514,19 @@ protected:
                     size_t clickCount = 0;
                     for (const auto& a : settings.loadedActions) if (a.down) clickCount++;
 
-                    self->m_statusLabel->setString(
-                        fmt::format("[{}] Wczytano {} klikniec ({} FPS)!", fmtName, clickCount, static_cast<int>(std::round(fps))).c_str()
+                    std::string msg = fmt::format(
+                        "[{}] Zaladowano {} klikniec ({} FPS)!",
+                        fmtName, clickCount, static_cast<int>(std::round(fps))
                     );
+                    self->m_statusLabel->setString(msg.c_str());
                     self->m_statusLabel->setColor({115, 245, 130});
+                    Notification::create(msg, NotificationIcon::Success)->show();
+
+                    PlaybackController::get().refreshHud();
                 } else {
                     self->m_statusLabel->setString(err.c_str());
                     self->m_statusLabel->setColor({255, 100, 100});
+                    Notification::create(err, NotificationIcon::Error)->show();
                 }
 
                 settings.save();
@@ -2324,16 +2539,14 @@ protected:
         auto& settings = ModSettings::get();
         settings.cbfEnabled = !m_cbfToggle->isToggled();
         settings.save();
-
-        if (auto pl = PlayLayer::get()) {
-            static_cast<FWCPlayLayer*>(pl)->refreshHudLayout();
-        }
+        PlaybackController::get().refreshHud();
     }
 
     void onToggleAutoPlay(CCObject*) {
         auto& settings = ModSettings::get();
         settings.autoPlayMacro = !m_autoPlayToggle->isToggled();
         settings.save();
+        PlaybackController::get().refreshHud();
     }
 
     void onToggleRings(CCObject*) {
@@ -2372,6 +2585,50 @@ protected:
         Popup::keyDown(key, p1);
     }
 
+    void onPlayMacroNow(CCObject*) {
+        auto& settings = ModSettings::get();
+        double fps = numFromString<double>(m_fpsInput->getString()).unwrapOr(240.0);
+        if (fps <= 0.0) fps = 240.0;
+        settings.macroFPS = fps;
+        settings.autoPlayMacro = true;
+        settings.save();
+
+        auto pl = PlayLayer::get();
+        if (!pl) {
+            Notification::create("Wejdz najpierw na poziom!", NotificationIcon::Warning)->show();
+            return;
+        }
+
+        if (settings.macroPath.empty()) {
+            Notification::create("Najpierw wybierz plik makra!", NotificationIcon::Error)->show();
+            return;
+        }
+
+        std::string err, fmtName;
+        if (!MacroAnalyzer::loadMacroFile(settings.macroPath, settings.macroFPS, settings.loadedActions, fmtName, err)) {
+            Notification::create(err, NotificationIcon::Error)->show();
+            return;
+        }
+        settings.detectedFormat = fmtName;
+
+        // Odpauzowujemy gre i restartujemy poziom z aktywnym makrem
+        if (auto scene = CCDirector::sharedDirector()->getRunningScene()) {
+            CCArrayExt<CCNode*> children = scene->getChildren();
+            std::vector<PauseLayer*> pauseLayers;
+            for (auto* child : children) {
+                if (auto plPause = typeinfo_cast<PauseLayer*>(child)) {
+                    pauseLayers.push_back(plPause);
+                }
+            }
+            for (auto* p : pauseLayers) {
+                p->onResume(nullptr);
+            }
+        }
+
+        this->onClose(nullptr);
+        pl->resetLevel();
+    }
+
     void onLoadSavedCache(CCObject*) {
         auto pl = PlayLayer::get();
         if (!pl) return;
@@ -2379,7 +2636,7 @@ protected:
         if (LevelCacheManager::restoreSavedForLevel(pl)) {
             ModSettings::get().autoPlayMacro = true;
             ModSettings::get().save();
-            static_cast<FWCPlayLayer*>(pl)->refreshHudLayout();
+            PlaybackController::get().refreshHud();
             pl->resetLevel();
             Notification::create("Wczytano zapisana analize poziomu!", NotificationIcon::Success)->show();
             this->onClose(nullptr);
