@@ -60,6 +60,7 @@ public:
     std::vector<MacroAction> loadedActions;
     std::vector<AnalyzedClick> analyzedClicks;
     bool hasAnalysis = false;
+    bool isAnalysisScreenOpen = false;
 
     static ModSettings& get() {
         static ModSettings instance;
@@ -1391,6 +1392,7 @@ class $modify(FWCPlayLayer, PlayLayer) {
         if (!PlayLayer::init(level, dontCreateObjects)) return false;
 
         ModSettings::get().loadFromSaved();
+        ModSettings::get().isAnalysisScreenOpen = false;
 
         auto hud = CounterHUD::create();
         hud->setID("frame-window-hud");
@@ -1446,14 +1448,12 @@ class $modify(FWCPlayLayer, PlayLayer) {
             return;
         }
 
-        // Gdy otwarty jest pelnoekranowy ekran analizy, zatrzymujemy rozgrywke
-        if (auto scene = CCDirector::sharedDirector()->getRunningScene()) {
-            if (scene->getChildByID("fwc-fullscreen-analysis")) {
-                return;
-            }
-        }
-
         auto& settings = ModSettings::get();
+
+        // Gdy otwarty jest pelnoekranowy ekran analizy, zatrzymujemy rozgrywke
+        if (settings.isAnalysisScreenOpen) {
+            return;
+        }
 
         bool dead = (m_player1 && m_player1->m_isDead) || (m_player2 && m_player2->m_isDead);
         if (dead || m_hasCompletedLevel) {
@@ -1526,17 +1526,16 @@ class $modify(FWCPlayLayer, PlayLayer) {
 };
 
 // ============================================================================
-// 7. PEŁNOEKRANOWY EKRAN ANALIZY (% + POTWIERDZENIE WYJŚCIA + POWTÓRKA / WYJDŹ)
+// 7. PEŁNOEKRANOWY EKRAN ANALIZY (FLAlertLayer + % + POTWIERDZENIE + POWTÓRKA)
 // ============================================================================
 
-class FullScreenAnalysisLayer : public CCLayerColor {
+class FullScreenAnalysisLayer : public FLAlertLayer {
 private:
     CCLabelBMFont* m_titleLabel = nullptr;
     CCLabelBMFont* m_percentLabel = nullptr;
     CCLabelBMFont* m_subLabel = nullptr;
     CCLayerColor* m_barFill = nullptr;
 
-    CCMenu* m_mainMenu = nullptr;
     CCMenuItemSpriteExtra* m_abortBtn = nullptr;
     CCMenuItemSpriteExtra* m_replayBtn = nullptr;
     CCMenuItemSpriteExtra* m_exitBtn = nullptr;
@@ -1566,15 +1565,28 @@ public:
         return nullptr;
     }
 
+    ~FullScreenAnalysisLayer() override {
+        ModSettings::get().isAnalysisScreenOpen = false;
+    }
+
     bool init() override {
         if (!CCLayerColor::initWithColor({12, 15, 24, 255})) return false;
+
+        ModSettings::get().isAnalysisScreenOpen = true;
 
         auto winSize = CCDirector::sharedDirector()->getWinSize();
         this->setContentSize(winSize);
         this->setID("fwc-fullscreen-analysis");
-        this->setZOrder(10000);
         this->setTouchEnabled(true);
         this->setKeypadEnabled(true);
+
+        this->m_mainLayer = CCLayer::create();
+        this->m_mainLayer->setContentSize(winSize);
+        this->addChild(this->m_mainLayer);
+
+        this->m_buttonMenu = CCMenu::create();
+        this->m_buttonMenu->setPosition({0.f, 0.f});
+        this->m_mainLayer->addChild(this->m_buttonMenu, 10);
 
         float cx = winSize.width / 2.f;
         float cy = winSize.height / 2.f;
@@ -1582,89 +1594,65 @@ public:
         auto outerFrame = CCScale9Sprite::create("GJ_square01.png");
         outerFrame->setContentSize({winSize.width - 28.f, winSize.height - 28.f});
         outerFrame->setPosition({cx, cy});
-        this->addChild(outerFrame, 1);
+        this->m_mainLayer->addChild(outerFrame, 1);
 
         m_titleLabel = CCLabelBMFont::create("Analiza klatek makra...", "goldFont.fnt");
         m_titleLabel->setScale(0.82f);
         m_titleLabel->setPosition({cx, cy + 84.f});
-        this->addChild(m_titleLabel, 2);
+        this->m_mainLayer->addChild(m_titleLabel, 2);
 
         m_percentLabel = CCLabelBMFont::create("0%", "bigFont.fnt");
         m_percentLabel->setScale(1.05f);
         m_percentLabel->setPosition({cx, cy + 32.f});
-        this->addChild(m_percentLabel, 2);
+        this->m_mainLayer->addChild(m_percentLabel, 2);
 
         auto barBorder = CCScale9Sprite::create("GJ_square02.png");
         barBorder->setContentSize({m_barMaxWidth + 14.f, 30.f});
         barBorder->setPosition({cx, cy - 12.f});
-        this->addChild(barBorder, 2);
+        this->m_mainLayer->addChild(barBorder, 2);
 
         auto barTrack = CCLayerColor::create({25, 28, 38, 255}, m_barMaxWidth, 18.f);
         barTrack->setPosition({cx - m_barMaxWidth / 2.f, cy - 21.f});
-        this->addChild(barTrack, 3);
+        this->m_mainLayer->addChild(barTrack, 3);
 
         m_barFill = CCLayerColor::create({100, 235, 125, 255}, 0.f, 18.f);
         m_barFill->setPosition({cx - m_barMaxWidth / 2.f, cy - 21.f});
-        this->addChild(m_barFill, 4);
+        this->m_mainLayer->addChild(m_barFill, 4);
 
         m_subLabel = CCLabelBMFont::create("Przygotowywanie symulacji poziomu...", "chatFont.fnt");
         m_subLabel->setScale(0.76f);
         m_subLabel->setPosition({cx, cy - 46.f});
-        this->addChild(m_subLabel, 2);
-
-        m_mainMenu = CCMenu::create();
-        m_mainMenu->setPosition({0.f, 0.f});
-        m_mainMenu->setHandlerPriority(-200);
-        this->addChild(m_mainMenu, 5);
+        this->m_mainLayer->addChild(m_subLabel, 2);
 
         // Przycisk wyjscia podczas trwania analizy
         auto abortSpr = ButtonSprite::create("Wyjdz", "goldFont.fnt", "GJ_button_06.png", 0.80f);
         m_abortBtn = CCMenuItemSpriteExtra::create(abortSpr, this, menu_selector(FullScreenAnalysisLayer::onAskAbort));
         m_abortBtn->setPosition({cx, cy - 94.f});
-        m_mainMenu->addChild(m_abortBtn);
+        this->m_buttonMenu->addChild(m_abortBtn);
 
         // Przyciski po zakonczeniu analizy: Powtorka i Wyjdz
         auto replaySpr = ButtonSprite::create("Powtorka", "goldFont.fnt", "GJ_button_01.png", 0.82f);
         m_replayBtn = CCMenuItemSpriteExtra::create(replaySpr, this, menu_selector(FullScreenAnalysisLayer::onReplayLevel));
         m_replayBtn->setPosition({cx - 86.f, cy - 94.f});
         m_replayBtn->setVisible(false);
-        m_mainMenu->addChild(m_replayBtn);
+        this->m_buttonMenu->addChild(m_replayBtn);
 
         auto exitSpr = ButtonSprite::create("Wyjdz", "goldFont.fnt", "GJ_button_06.png", 0.82f);
         m_exitBtn = CCMenuItemSpriteExtra::create(exitSpr, this, menu_selector(FullScreenAnalysisLayer::onExitToLobby));
         m_exitBtn->setPosition({cx + 86.f, cy - 94.f});
         m_exitBtn->setVisible(false);
-        m_mainMenu->addChild(m_exitBtn);
+        this->m_buttonMenu->addChild(m_exitBtn);
 
         this->scheduleUpdate();
         return true;
     }
 
-    void showOnCurrentScene() {
-        if (auto scene = CCDirector::sharedDirector()->getRunningScene()) {
-            if (auto existing = scene->getChildByID("fwc-fullscreen-analysis")) {
-                existing->removeFromParent();
-            }
-            scene->addChild(this, 10000);
-        }
-    }
-
-    void registerWithTouchDispatcher() override {
-        CCDirector::sharedDirector()->getTouchDispatcher()->addTargetedDelegate(this, -125, true);
-    }
-
-    bool ccTouchBegan(CCTouch*, CCEvent*) override {
-        return true;
-    }
-
-    void keyDown(enumKeyCodes key, double) override {
+    void keyBackClicked() override {
         if (m_isConfirmOpen) {
-            if (key == KEY_Escape) {
-                onCancelAbort(nullptr);
-            }
+            onCancelAbort(nullptr);
             return;
         }
-        if (key == KEY_Escape && !m_isFinished) {
+        if (!m_isFinished) {
             onAskAbort(nullptr);
         }
     }
@@ -1728,11 +1716,11 @@ public:
         auto pl = PlayLayer::get();
         if (!pl) {
             m_aborted = true;
+            ModSettings::get().isAnalysisScreenOpen = false;
             this->removeFromParent();
             return;
         }
         auto fwcPL = static_cast<FWCPlayLayer*>(pl);
-
         auto& settings = ModSettings::get();
 
         // Krok 0: Pozwalamy wyrenderowac ekran startowy 0% na pierwszej klatce
@@ -1771,12 +1759,14 @@ public:
             return;
         }
 
-        // Krok 2: Stopniowa symulacja okienek klatek z budzetem 14 ms na klatke
+        // Krok 2: Stopniowa symulacja okienek klatek z plynna aktualizacja paska %
         size_t total = std::min(m_workingClicks.size(), m_pendingClickActionIndices.size());
+        size_t maxPerFrame = std::max<size_t>(1, total / 35);
+        size_t processedThisFrame = 0;
         auto frameStart = std::chrono::steady_clock::now();
 
         fwcPL->setSimInternal(true);
-        while (m_evalCursor < total) {
+        while (m_evalCursor < total && processedThisFrame < maxPerFrame) {
             size_t k = m_evalCursor;
             size_t actIdx = m_pendingClickActionIndices[k];
             double nextClickTime = (k + 1 < total)
@@ -1794,11 +1784,12 @@ public:
             );
 
             m_evalCursor++;
+            processedThisFrame++;
 
             auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - frameStart
             ).count();
-            if (elapsedMs >= 14) break;
+            if (elapsedMs >= 12) break;
         }
 
         updateProgressUI(m_evalCursor, total);
@@ -1826,10 +1817,10 @@ public:
         float cx = winSize.width / 2.f;
         float cy = winSize.height / 2.f;
 
-        m_confirmBackdrop = CCLayerColor::create({0, 0, 0, 195});
+        m_confirmBackdrop = CCLayerColor::create({0, 0, 0, 205});
         m_confirmBackdrop->setContentSize(winSize);
-        m_confirmBackdrop->setZOrder(20);
-        this->addChild(m_confirmBackdrop);
+        m_confirmBackdrop->setZOrder(50);
+        this->m_mainLayer->addChild(m_confirmBackdrop);
 
         auto box = CCScale9Sprite::create("GJ_square02.png");
         box->setContentSize({360.f, 175.f});
@@ -1854,7 +1845,6 @@ public:
 
         m_confirmMenu = CCMenu::create();
         m_confirmMenu->setPosition({0.f, 0.f});
-        m_confirmMenu->setHandlerPriority(-300);
         m_confirmBackdrop->addChild(m_confirmMenu, 3);
 
         auto yesSpr = ButtonSprite::create("Tak, wyjdz", "goldFont.fnt", "GJ_button_06.png", 0.65f);
@@ -1866,6 +1856,8 @@ public:
         auto noBtn = CCMenuItemSpriteExtra::create(noSpr, this, menu_selector(FullScreenAnalysisLayer::onCancelAbort));
         noBtn->setPosition({cx + 78.f, cy - 50.f});
         m_confirmMenu->addChild(noBtn);
+
+        this->handleTouchPriority(this);
     }
 
     void onCancelAbort(CCObject*) {
@@ -1881,6 +1873,7 @@ public:
         m_aborted = true;
         m_isConfirmOpen = false;
         this->unscheduleUpdate();
+        ModSettings::get().isAnalysisScreenOpen = false;
 
         auto pl = PlayLayer::get();
         if (pl) {
@@ -1899,6 +1892,7 @@ public:
         this->unscheduleUpdate();
         ModSettings::get().autoPlayMacro = true;
         ModSettings::get().save();
+        ModSettings::get().isAnalysisScreenOpen = false;
 
         auto pl = PlayLayer::get();
         if (pl) {
@@ -1917,6 +1911,7 @@ public:
 
     void onExitToLobby(CCObject*) {
         this->unscheduleUpdate();
+        ModSettings::get().isAnalysisScreenOpen = false;
 
         auto pl = PlayLayer::get();
         if (pl) {
@@ -2299,9 +2294,8 @@ protected:
         }
         settings.detectedFormat = fmtName;
 
-        // Natychmiast wyswietlamy pelnoekranowy ekran analizy na scenie
         auto fullScreen = FullScreenAnalysisLayer::create();
-        fullScreen->showOnCurrentScene();
+        fullScreen->show();
 
         this->onClose(nullptr);
     }
@@ -2315,7 +2309,7 @@ class $modify(FWCKeyboardDispatcher, CCKeyboardDispatcher) {
     bool dispatchKeyboardMSG(enumKeyCodes key, bool isKeyDown, bool isKeyRepeat, double timestamp) {
         if (isKeyDown && !isKeyRepeat && key == ModSettings::get().toggleKey) {
             auto scene = CCDirector::sharedDirector()->getRunningScene();
-            if (scene && !scene->getChildByID("fwc-settings-popup") && !scene->getChildByID("fwc-fullscreen-analysis")) {
+            if (scene && !scene->getChildByID("fwc-settings-popup") && !ModSettings::get().isAnalysisScreenOpen) {
                 auto popup = ModPopup::create();
                 popup->setID("fwc-settings-popup");
                 popup->show();
