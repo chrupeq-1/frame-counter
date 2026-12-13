@@ -154,8 +154,8 @@ public:
         return fmt::format("local_{}", pl->m_level->m_levelName);
     }
 
-    static std::filesystem::path getCacheFilePath() {
-        return Mod::get()->getSaveDir() / "fwc_level_cache.json";
+    static std::string getCacheFilePath() {
+        return std::string((Mod::get()->getSaveDir() / "fwc_level_cache.json").string());
     }
 
     static matjson::Value loadRoot() {
@@ -437,7 +437,6 @@ public:
                 currentFrame += delta;
 
                 if (hasPhysicsInput) {
-                    // PhysicsInput rozszerzenie: 4 floaty (x, y, yVel, rotation) + 1 bool (upsideDown) = 17 bajtów
                     if (m_pos + 17 > m_buf.size()) return false;
                     m_pos += 17;
                 }
@@ -1277,7 +1276,6 @@ public:
         m_percentLabel->setPosition({cx, cy + 20.f});
         this->addChild(m_percentLabel, 2);
 
-        // Tło paska postępu
         auto barBg = CCLayerColor::create({35, 35, 45, 255}, m_barMaxWidth + 4.f, 18.f);
         barBg->setPosition({cx - (m_barMaxWidth + 4.f) / 2.f, cy - 14.f});
         this->addChild(barBg, 2);
@@ -1842,7 +1840,6 @@ class $modify(FWCPlayLayer, PlayLayer) {
         }
         m_fields->m_worldOverlay = overlay;
 
-        // Automatyczne wczytanie zapisanej analizy dla tego poziomu (bez ponownego liczenia)
         if (LevelCacheManager::restoreSavedForLevel(this)) {
             hud->rebuildLayout(ModSettings::get().cbfEnabled);
         } else {
@@ -1879,7 +1876,6 @@ class $modify(FWCPlayLayer, PlayLayer) {
     }
 
     void update(float dt) {
-        // Wewnętrzne wywołanie z symulatora fizyki
         if (m_fields->m_simInternalCall) {
             PlayLayer::update(dt);
             return;
@@ -1956,7 +1952,6 @@ class $modify(FWCPlayLayer, PlayLayer) {
                     settings.analyzedClicks = m_fields->m_workingClicks;
                     settings.hasAnalysis = !settings.analyzedClicks.empty();
 
-                    // Zapamiętujemy makro i wyniki analizy dopiero po jej ukończeniu w 100%
                     LevelCacheManager::saveCompletedLevelAnalysis(this);
 
                     if (m_fields->m_hud) {
@@ -1985,11 +1980,10 @@ class $modify(FWCPlayLayer, PlayLayer) {
             return;
         }
 
-        // 4. Odtwarzanie makra w dokladnych krokach 240 TPS (identycznie jak w symulacji)
+        // 4. Odtwarzanie makra w dokladnych krokach 240 TPS
         constexpr double physStep = 1.0 / 240.0;
         m_fields->m_stepAccumulator += static_cast<double>(dt);
 
-        // Zabezpieczenie przed skokiem czasu przy lagu
         if (m_fields->m_stepAccumulator > 0.1) {
             m_fields->m_stepAccumulator = 0.1;
         }
