@@ -29,12 +29,13 @@ struct MacroAction {
     bool player2 = false;
 };
 
-struct AnalyzedClick {
-    int clickIndex = 0;
+struct AnalyzedAction {
+    int actionIndex = 0;
     int frame = 0;
     double time = 0.0;
     double window60Hz = 0.0;
     CCPoint worldPos = {0.f, 0.f};
+    bool isRelease = false;
     bool valid = false;
     bool triggered = false;
 };
@@ -58,7 +59,7 @@ public:
     enumKeyCodes toggleKey = KEY_Insert;
 
     std::vector<MacroAction> loadedActions;
-    std::vector<AnalyzedClick> analyzedClicks;
+    std::vector<AnalyzedAction> analyzedActions;
     bool hasAnalysis = false;
     bool isAnalysisScreenOpen = false;
 
@@ -174,7 +175,7 @@ public:
 
     static void saveCompletedLevelAnalysis(PlayLayer* pl) {
         auto& settings = ModSettings::get();
-        if (!pl || !settings.hasAnalysis || settings.analyzedClicks.empty() || settings.loadedActions.empty()) {
+        if (!pl || !settings.hasAnalysis || settings.analyzedActions.empty() || settings.loadedActions.empty()) {
             return;
         }
 
@@ -192,16 +193,17 @@ public:
             }));
         }
 
-        std::vector<matjson::Value> clicksArr;
-        clicksArr.reserve(settings.analyzedClicks.size());
-        for (const auto& c : settings.analyzedClicks) {
-            clicksArr.push_back(matjson::makeObject({
-                {"clickIndex", c.clickIndex},
+        std::vector<matjson::Value> analyzedArr;
+        analyzedArr.reserve(settings.analyzedActions.size());
+        for (const auto& c : settings.analyzedActions) {
+            analyzedArr.push_back(matjson::makeObject({
+                {"actionIndex", c.actionIndex},
                 {"frame", c.frame},
                 {"time", c.time},
                 {"window60Hz", c.window60Hz},
                 {"x", static_cast<double>(c.worldPos.x)},
                 {"y", static_cast<double>(c.worldPos.y)},
+                {"isRelease", c.isRelease},
                 {"valid", c.valid}
             }));
         }
@@ -211,7 +213,7 @@ public:
             {"macroFPS", settings.macroFPS},
             {"cbfEnabled", settings.cbfEnabled},
             {"actions", matjson::Value(actionsArr)},
-            {"clicks", matjson::Value(clicksArr)}
+            {"analyzed", matjson::Value(analyzedArr)}
         });
 
         std::ofstream out(getCacheFilePath());
@@ -220,19 +222,24 @@ public:
         }
     }
 
-    static bool hasSavedForLevel(PlayLayer* pl, size_t* outClickCount = nullptr) {
+    static bool hasSavedForLevel(PlayLayer* pl, size_t* outValidCount = nullptr) {
         if (!pl) return false;
         std::string key = getLevelKey(pl);
         matjson::Value root = loadRoot();
         if (!root.contains(key) || !root[key].isObject()) return false;
         auto& entry = root[key];
-        if (!entry.contains("clicks") || !entry["clicks"].isArray()) return false;
-        auto arr = entry["clicks"].asArray();
+        if (!entry.contains("analyzed") || !entry["analyzed"].isArray()) return false;
+        auto arr = entry["analyzed"].asArray();
         if (!arr.isOk()) return false;
         auto vec = std::move(arr).unwrap();
         if (vec.empty()) return false;
-        if (outClickCount) *outClickCount = vec.size();
-        return true;
+
+        size_t validCount = 0;
+        for (const auto& item : vec) {
+            if (item["valid"].asBool().unwrapOr(false)) validCount++;
+        }
+        if (outValidCount) *outValidCount = validCount;
+        return validCount > 0;
     }
 
     static bool restoreSavedForLevel(PlayLayer* pl) {
@@ -243,13 +250,13 @@ public:
 
         auto& entry = root[key];
         if (!entry.contains("actions") || !entry["actions"].isArray() ||
-            !entry.contains("clicks") || !entry["clicks"].isArray()) {
+            !entry.contains("analyzed") || !entry["analyzed"].isArray()) {
             return false;
         }
 
         auto actRes = entry["actions"].asArray();
-        auto clkRes = entry["clicks"].asArray();
-        if (!actRes.isOk() || !clkRes.isOk()) return false;
+        auto anRes = entry["analyzed"].asArray();
+        if (!actRes.isOk() || !anRes.isOk()) return false;
 
         std::vector<MacroAction> restoredActions;
         for (const auto& item : std::move(actRes).unwrap()) {
@@ -261,21 +268,22 @@ public:
             restoredActions.push_back(a);
         }
 
-        std::vector<AnalyzedClick> restoredClicks;
-        for (const auto& item : std::move(clkRes).unwrap()) {
-            AnalyzedClick c;
-            c.clickIndex = item["clickIndex"].asInt().unwrapOr(0);
+        std::vector<AnalyzedAction> restoredAnalyzed;
+        for (const auto& item : std::move(anRes).unwrap()) {
+            AnalyzedAction c;
+            c.actionIndex = item["actionIndex"].asInt().unwrapOr(0);
             c.frame = item["frame"].asInt().unwrapOr(0);
             c.time = item["time"].asDouble().unwrapOr(0.0);
             c.window60Hz = item["window60Hz"].asDouble().unwrapOr(1.0);
             c.worldPos.x = static_cast<float>(item["x"].asDouble().unwrapOr(0.0));
             c.worldPos.y = static_cast<float>(item["y"].asDouble().unwrapOr(0.0));
-            c.valid = item["valid"].asBool().unwrapOr(true);
+            c.isRelease = item["isRelease"].asBool().unwrapOr(false);
+            c.valid = item["valid"].asBool().unwrapOr(false);
             c.triggered = false;
-            restoredClicks.push_back(c);
+            restoredAnalyzed.push_back(c);
         }
 
-        if (restoredActions.empty() || restoredClicks.empty()) return false;
+        if (restoredActions.empty() || restoredAnalyzed.empty()) return false;
 
         auto& settings = ModSettings::get();
         settings.macroPath = entry["macroPath"].asString().unwrapOr(settings.macroPath);
@@ -283,7 +291,7 @@ public:
         settings.cbfEnabled = entry["cbfEnabled"].asBool().unwrapOr(settings.cbfEnabled);
         settings.detectedFormat = "Zapisana analiza";
         settings.loadedActions = std::move(restoredActions);
-        settings.analyzedClicks = std::move(restoredClicks);
+        settings.analyzedActions = std::move(restoredAnalyzed);
         settings.hasAnalysis = true;
         return true;
     }
@@ -795,7 +803,7 @@ public:
 };
 
 // ============================================================================
-// 4. SILNIK ANALIZY FIZYKI (CBF / NON-CBF)
+// 4. SILNIK ANALIZY FIZYKI (KLIKI ORAZ PUSZCZENIA - CBF / NON-CBF)
 // ============================================================================
 
 class MacroAnalyzer {
@@ -984,7 +992,7 @@ public:
         return false;
     }
 
-    static bool simulateShiftedClick(
+    static bool simulateShiftedAction(
         PlayLayer* playLayer,
         const std::vector<MacroAction>& baseActions,
         size_t targetActionIdx,
@@ -992,14 +1000,39 @@ public:
         double evalEndTime
     ) {
         std::vector<MacroAction> testActions = baseActions;
+        bool isDown = testActions[targetActionIdx].down;
+        bool isP2 = testActions[targetActionIdx].player2;
         testActions[targetActionIdx].time = std::max(0.0, shiftedTime);
 
-        for (size_t i = targetActionIdx + 1; i < testActions.size(); ++i) {
-            if (testActions[i].player2 == testActions[targetActionIdx].player2 && !testActions[i].down) {
-                if (testActions[i].time <= testActions[targetActionIdx].time) {
-                    testActions[i].time = testActions[targetActionIdx].time + (1.0 / 240.0);
+        if (isDown) {
+            // Jesli przesuwamy klik (press) do przodu, jego puszczenie (release) nie moze byc wczesniej
+            for (size_t i = targetActionIdx + 1; i < testActions.size(); ++i) {
+                if (testActions[i].player2 == isP2 && !testActions[i].down) {
+                    if (testActions[i].time <= testActions[targetActionIdx].time) {
+                        testActions[i].time = testActions[targetActionIdx].time + (1.0 / 240.0);
+                    }
+                    break;
                 }
-                break;
+            }
+        } else {
+            // Jesli przesuwamy puszczenie (release) do tylu, nie moze byc przed swoim klikiem (press)
+            for (size_t i = targetActionIdx; i > 0; --i) {
+                size_t prevIdx = i - 1;
+                if (testActions[prevIdx].player2 == isP2 && testActions[prevIdx].down) {
+                    if (testActions[targetActionIdx].time <= testActions[prevIdx].time) {
+                        testActions[targetActionIdx].time = testActions[prevIdx].time + (1.0 / 240.0);
+                    }
+                    break;
+                }
+            }
+            // Nie moze tez nachodzic na kolejny klik tego samego gracza
+            for (size_t i = targetActionIdx + 1; i < testActions.size(); ++i) {
+                if (testActions[i].player2 == isP2 && testActions[i].down) {
+                    if (testActions[targetActionIdx].time >= testActions[i].time) {
+                        testActions[targetActionIdx].time = std::max(0.0, testActions[i].time - (1.0 / 240.0));
+                    }
+                    break;
+                }
             }
         }
 
@@ -1019,11 +1052,7 @@ public:
 
             while (actionCursor < testActions.size() && testActions[actionCursor].time <= simTime + 1e-7) {
                 const auto& act = testActions[actionCursor];
-                PlayerObject* player = act.player2 ? playLayer->m_player2 : playLayer->m_player1;
-                if (player) {
-                    if (act.down) player->pushButton(PlayerButton::Jump);
-                    else player->releaseButton(PlayerButton::Jump);
-                }
+                playLayer->handleButton(act.down, 1, !act.player2);
                 ++actionCursor;
             }
 
@@ -1038,11 +1067,11 @@ public:
         return !isPlayerDead(playLayer);
     }
 
-    static std::vector<AnalyzedClick> collectBaseClicks(
+    static std::vector<AnalyzedAction> collectBaseActions(
         PlayLayer* playLayer,
         const std::vector<MacroAction>& actions
     ) {
-        std::vector<AnalyzedClick> results;
+        std::vector<AnalyzedAction> results;
         if (!playLayer || !playLayer->m_player1 || actions.empty()) return results;
 
         playLayer->resetLevel();
@@ -1050,7 +1079,7 @@ public:
         double maxTime = actions.back().time + 0.6;
         uint64_t tick = 0;
         size_t cursor = 0;
-        int clickCounter = 0;
+        int actionCounter = 0;
 
         while (true) {
             double simTime = static_cast<double>(tick) * physStep;
@@ -1060,20 +1089,16 @@ public:
                 const auto& act = actions[cursor];
                 PlayerObject* player = act.player2 ? playLayer->m_player2 : playLayer->m_player1;
                 if (player) {
-                    if (act.down) {
-                        AnalyzedClick ac;
-                        ac.clickIndex = clickCounter++;
-                        ac.frame = act.frame;
-                        ac.time = act.time;
-                        ac.worldPos = player->getPosition();
-                        ac.valid = true;
-                        results.push_back(ac);
-
-                        player->pushButton(PlayerButton::Jump);
-                    } else {
-                        player->releaseButton(PlayerButton::Jump);
-                    }
+                    AnalyzedAction aa;
+                    aa.actionIndex = actionCounter++;
+                    aa.frame = act.frame;
+                    aa.time = act.time;
+                    aa.worldPos = player->getPosition();
+                    aa.isRelease = !act.down;
+                    aa.valid = true;
+                    results.push_back(aa);
                 }
+                playLayer->handleButton(act.down, 1, !act.player2);
                 ++cursor;
             }
 
@@ -1085,43 +1110,71 @@ public:
         return results;
     }
 
-    static double evaluateSingleClickWindow(
+    static double evaluateSingleActionWindow(
         PlayLayer* playLayer,
         const std::vector<MacroAction>& actions,
         size_t actIdx,
-        double nextClickTime,
+        double nextActionTime,
         double maxTime,
         double macroFPS,
         bool cbfEnabled
     ) {
         const double maxWindowSec = 12.5 / 60.0;
         double baseTime = actions[actIdx].time;
-        double evalEndTime = std::min(maxTime, std::max(baseTime + 0.45, nextClickTime + 0.18));
+        bool isDown = actions[actIdx].down;
+        bool isP2 = actions[actIdx].player2;
+        double evalEndTime = std::min(maxTime, std::max(baseTime + 0.45, nextActionTime + 0.18));
+
+        double earliestBound = std::max(0.0, baseTime - maxWindowSec);
+        double latestBound = baseTime + maxWindowSec;
+
+        if (!isDown) {
+            // Dla puszczenia (release) ograniczamy zakres do przedzialu [poprzedni_klik, nastepny_klik]
+            for (size_t i = actIdx; i > 0; --i) {
+                size_t prevIdx = i - 1;
+                if (actions[prevIdx].player2 == isP2 && actions[prevIdx].down) {
+                    earliestBound = std::max(earliestBound, actions[prevIdx].time + (1.0 / 240.0));
+                    break;
+                }
+            }
+            for (size_t i = actIdx + 1; i < actions.size(); ++i) {
+                if (actions[i].player2 == isP2 && actions[i].down) {
+                    latestBound = std::min(latestBound, std::max(earliestBound, actions[i].time - (1.0 / 240.0)));
+                    break;
+                }
+            }
+        }
 
         if (cbfEnabled) {
-            double lowEarly = std::max(0.0, baseTime - maxWindowSec);
-            double highEarly = baseTime;
-            for (int iter = 0; iter < 11; ++iter) {
-                double mid = 0.5 * (lowEarly + highEarly);
-                if (simulateShiftedClick(playLayer, actions, actIdx, mid, evalEndTime)) {
-                    highEarly = mid;
-                } else {
-                    lowEarly = mid;
+            double earliestTime = earliestBound;
+            if (!simulateShiftedAction(playLayer, actions, actIdx, earliestBound, evalEndTime)) {
+                double lowEarly = earliestBound;
+                double highEarly = baseTime;
+                for (int iter = 0; iter < 11; ++iter) {
+                    double mid = 0.5 * (lowEarly + highEarly);
+                    if (simulateShiftedAction(playLayer, actions, actIdx, mid, evalEndTime)) {
+                        highEarly = mid;
+                    } else {
+                        lowEarly = mid;
+                    }
                 }
+                earliestTime = highEarly;
             }
-            double earliestTime = highEarly;
 
-            double lowLate = baseTime;
-            double highLate = baseTime + maxWindowSec;
-            for (int iter = 0; iter < 11; ++iter) {
-                double mid = 0.5 * (lowLate + highLate);
-                if (simulateShiftedClick(playLayer, actions, actIdx, mid, evalEndTime)) {
-                    lowLate = mid;
-                } else {
-                    highLate = mid;
+            double latestTime = latestBound;
+            if (!simulateShiftedAction(playLayer, actions, actIdx, latestBound, evalEndTime)) {
+                double lowLate = baseTime;
+                double highLate = latestBound;
+                for (int iter = 0; iter < 11; ++iter) {
+                    double mid = 0.5 * (lowLate + highLate);
+                    if (simulateShiftedAction(playLayer, actions, actIdx, mid, evalEndTime)) {
+                        lowLate = mid;
+                    } else {
+                        highLate = mid;
+                    }
                 }
+                latestTime = lowLate;
             }
-            double latestTime = lowLate;
 
             double rawWindow60 = (latestTime - earliestTime) * 60.0;
             if (rawWindow60 < 0.01) rawWindow60 = 0.01;
@@ -1133,8 +1186,8 @@ public:
 
             for (int step = 1; step <= maxTicks; ++step) {
                 double tTest = baseTime - step * tickDt;
-                if (tTest < 0.0) break;
-                if (simulateShiftedClick(playLayer, actions, actIdx, tTest, evalEndTime)) {
+                if (tTest < earliestBound) break;
+                if (simulateShiftedAction(playLayer, actions, actIdx, tTest, evalEndTime)) {
                     validTicks++;
                 } else {
                     break;
@@ -1143,7 +1196,8 @@ public:
 
             for (int step = 1; step <= maxTicks; ++step) {
                 double tTest = baseTime + step * tickDt;
-                if (simulateShiftedClick(playLayer, actions, actIdx, tTest, evalEndTime)) {
+                if (tTest > latestBound) break;
+                if (simulateShiftedAction(playLayer, actions, actIdx, tTest, evalEndTime)) {
                     validTicks++;
                 } else {
                     break;
@@ -1243,7 +1297,7 @@ public:
         }
     }
 
-    void registerClick(double window60Hz) {
+    void registerAction(double window60Hz) {
         if (m_currentCBF != ModSettings::get().cbfEnabled) {
             rebuildLayout(ModSettings::get().cbfEnabled);
         }
@@ -1294,7 +1348,7 @@ public:
 };
 
 // ============================================================================
-// 6. RYSOWANIE OKRĘGÓW, DŹWIĘKI NAN_GD I HOOKI PLAYLAYER
+// 6. RYSOWANIE ZNACZNIKÓW (OKRĄG = KLIK, ROMB = PUSZCZENIE), DŹWIĘKI I HOOKI
 // ============================================================================
 
 static void playNanGDClickSound(double window60Hz, bool cbfEnabled) {
@@ -1316,7 +1370,7 @@ static void playNanGDClickSound(double window60Hz, bool cbfEnabled) {
     }
 }
 
-static void spawnClickIndicator(CCNode* parentLayer, CCPoint pos, double window60Hz, bool cbfEnabled) {
+static void spawnActionIndicator(CCNode* parentLayer, CCPoint pos, double window60Hz, bool cbfEnabled, bool isRelease) {
     if (!parentLayer) return;
 
     ccColor3B color = ModSettings::getColorForWindow(window60Hz, cbfEnabled);
@@ -1325,21 +1379,32 @@ static void spawnClickIndicator(CCNode* parentLayer, CCPoint pos, double window6
     container->setZOrder(500);
 
     auto drawNode = CCDrawNode::create();
-    constexpr int segments = 48;
-    constexpr float radius = 15.5f;
-    constexpr float pi = 3.14159265358979323846f;
-
     ccColor4F blackBorder = {0.f, 0.f, 0.f, 1.f};
     ccColor4F innerColor = {color.r / 255.f, color.g / 255.f, color.b / 255.f, 1.f};
 
-    for (int i = 0; i < segments; ++i) {
-        float a1 = (2.f * pi * i) / segments;
-        float a2 = (2.f * pi * (i + 1)) / segments;
-        CCPoint p1 = {std::cos(a1) * radius, std::sin(a1) * radius};
-        CCPoint p2 = {std::cos(a2) * radius, std::sin(a2) * radius};
-
-        drawNode->drawSegment(p1, p2, 3.6f, blackBorder);
-        drawNode->drawSegment(p1, p2, 2.1f, innerColor);
+    if (!isRelease) {
+        // Okrag dla wciecia (klikniecia)
+        constexpr int segments = 48;
+        constexpr float radius = 15.5f;
+        constexpr float pi = 3.14159265358979323846f;
+        for (int i = 0; i < segments; ++i) {
+            float a1 = (2.f * pi * i) / segments;
+            float a2 = (2.f * pi * (i + 1)) / segments;
+            CCPoint p1 = {std::cos(a1) * radius, std::sin(a1) * radius};
+            CCPoint p2 = {std::cos(a2) * radius, std::sin(a2) * radius};
+            drawNode->drawSegment(p1, p2, 3.6f, blackBorder);
+            drawNode->drawSegment(p1, p2, 2.1f, innerColor);
+        }
+    } else {
+        // Romb dla puszczenia przycisku (Wave / Ship / Robot)
+        constexpr float r = 16.5f;
+        CCPoint pts[4] = {{0.f, r}, {r, 0.f}, {0.f, -r}, {-r, 0.f}};
+        for (int i = 0; i < 4; ++i) {
+            CCPoint p1 = pts[i];
+            CCPoint p2 = pts[(i + 1) % 4];
+            drawNode->drawSegment(p1, p2, 3.6f, blackBorder);
+            drawNode->drawSegment(p1, p2, 2.1f, innerColor);
+        }
     }
     container->addChild(drawNode, 1);
 
@@ -1373,7 +1438,7 @@ class $modify(FWCPlayLayer, PlayLayer) {
         double m_stepAccumulator = 0.0;
         uint64_t m_simTick = 0;
         size_t m_macroCursor = 0;
-        size_t m_clickCursor = 0;
+        size_t m_analyzedCursor = 0;
 
         bool m_simInternalCall = false;
     };
@@ -1386,6 +1451,76 @@ class $modify(FWCPlayLayer, PlayLayer) {
         if (m_fields->m_hud) {
             m_fields->m_hud->rebuildLayout(ModSettings::get().cbfEnabled);
         }
+    }
+
+    void resetPlaybackState() {
+        m_fields->m_stepAccumulator = 0.0;
+        m_fields->m_simTick = 0;
+        m_fields->m_macroCursor = 0;
+        m_fields->m_analyzedCursor = 0;
+
+        this->handleButton(false, 1, true);
+        this->handleButton(false, 1, false);
+
+        for (auto& item : ModSettings::get().analyzedActions) {
+            item.triggered = false;
+        }
+
+        if (m_fields->m_hud) {
+            m_fields->m_hud->resetCounts();
+        }
+        if (m_fields->m_worldOverlay) {
+            m_fields->m_worldOverlay->removeAllChildren();
+        }
+    }
+
+    void stepSinglePhysicsTick() {
+        auto& settings = ModSettings::get();
+        constexpr double physStep = 1.0 / 240.0;
+        double simTime = static_cast<double>(m_fields->m_simTick) * physStep;
+
+        if (settings.autoPlayMacro && !settings.loadedActions.empty()) {
+            while (m_fields->m_macroCursor < settings.loadedActions.size() &&
+                   settings.loadedActions[m_fields->m_macroCursor].time <= simTime + 1e-7) {
+                const auto& act = settings.loadedActions[m_fields->m_macroCursor];
+                this->handleButton(act.down, 1, !act.player2);
+                m_fields->m_macroCursor++;
+            }
+        }
+
+        if (settings.hasAnalysis && !settings.analyzedActions.empty()) {
+            while (m_fields->m_analyzedCursor < settings.analyzedActions.size() &&
+                   settings.analyzedActions[m_fields->m_analyzedCursor].time <= simTime + 1e-7) {
+                auto& item = settings.analyzedActions[m_fields->m_analyzedCursor];
+                if (!item.triggered && item.valid) {
+                    item.triggered = true;
+
+                    if (m_fields->m_hud) {
+                        m_fields->m_hud->registerAction(item.window60Hz);
+                    }
+
+                    playNanGDClickSound(item.window60Hz, settings.cbfEnabled);
+
+                    if (settings.showWorldRings && m_fields->m_worldOverlay) {
+                        CCPoint renderPos = m_player1 ? m_player1->getPosition() : item.worldPos;
+                        spawnActionIndicator(
+                            m_fields->m_worldOverlay,
+                            renderPos,
+                            item.window60Hz,
+                            settings.cbfEnabled,
+                            item.isRelease
+                        );
+                    }
+                }
+                m_fields->m_analyzedCursor++;
+            }
+        }
+
+        m_fields->m_simInternalCall = true;
+        PlayLayer::update(static_cast<float>(physStep));
+        m_fields->m_simInternalCall = false;
+
+        m_fields->m_simTick++;
     }
 
     bool init(GJGameLevel* level, bool dontCreateObjects) {
@@ -1411,34 +1546,18 @@ class $modify(FWCPlayLayer, PlayLayer) {
             hud->rebuildLayout(ModSettings::get().cbfEnabled);
         } else {
             ModSettings::get().hasAnalysis = false;
-            ModSettings::get().analyzedClicks.clear();
+            ModSettings::get().analyzedActions.clear();
         }
 
+        resetPlaybackState();
         return true;
     }
 
     void resetLevel() {
         PlayLayer::resetLevel();
 
-        if (m_fields->m_simInternalCall) return;
-
-        m_fields->m_stepAccumulator = 0.0;
-        m_fields->m_simTick = 0;
-        m_fields->m_macroCursor = 0;
-        m_fields->m_clickCursor = 0;
-
-        if (m_player1) m_player1->releaseButton(PlayerButton::Jump);
-        if (m_player2) m_player2->releaseButton(PlayerButton::Jump);
-
-        for (auto& click : ModSettings::get().analyzedClicks) {
-            click.triggered = false;
-        }
-
-        if (m_fields->m_hud) {
-            m_fields->m_hud->resetCounts();
-        }
-        if (m_fields->m_worldOverlay) {
-            m_fields->m_worldOverlay->removeAllChildren();
+        if (!m_fields->m_simInternalCall) {
+            resetPlaybackState();
         }
     }
 
@@ -1449,8 +1568,6 @@ class $modify(FWCPlayLayer, PlayLayer) {
         }
 
         auto& settings = ModSettings::get();
-
-        // Gdy otwarty jest pelnoekranowy ekran analizy, zatrzymujemy rozgrywke
         if (settings.isAnalysisScreenOpen) {
             return;
         }
@@ -1461,62 +1578,21 @@ class $modify(FWCPlayLayer, PlayLayer) {
             return;
         }
 
-        constexpr double physStep = 1.0 / 240.0;
-        m_fields->m_stepAccumulator += static_cast<double>(dt);
+        bool hasWork = (settings.autoPlayMacro && !settings.loadedActions.empty()) ||
+                       (settings.hasAnalysis && !settings.analyzedActions.empty());
 
-        if (m_fields->m_stepAccumulator > 0.1) {
-            m_fields->m_stepAccumulator = 0.1;
+        if (!hasWork) {
+            PlayLayer::update(dt);
+            return;
         }
 
+        constexpr double physStep = 1.0 / 240.0;
+        double clampedDt = std::min(static_cast<double>(dt), 0.05);
+        m_fields->m_stepAccumulator += clampedDt;
+
         while (m_fields->m_stepAccumulator >= physStep - 1e-8) {
-            double simTime = static_cast<double>(m_fields->m_simTick) * physStep;
-
-            if (settings.autoPlayMacro && !settings.loadedActions.empty()) {
-                while (m_fields->m_macroCursor < settings.loadedActions.size() &&
-                       settings.loadedActions[m_fields->m_macroCursor].time <= simTime + 1e-7) {
-                    const auto& act = settings.loadedActions[m_fields->m_macroCursor];
-                    PlayerObject* p = act.player2 ? m_player2 : m_player1;
-                    if (p) {
-                        if (act.down) p->pushButton(PlayerButton::Jump);
-                        else p->releaseButton(PlayerButton::Jump);
-                    }
-                    m_fields->m_macroCursor++;
-                }
-            }
-
-            if (settings.hasAnalysis && !settings.analyzedClicks.empty()) {
-                while (m_fields->m_clickCursor < settings.analyzedClicks.size() &&
-                       settings.analyzedClicks[m_fields->m_clickCursor].time <= simTime + 1e-7) {
-                    auto& click = settings.analyzedClicks[m_fields->m_clickCursor];
-                    if (!click.triggered && click.valid) {
-                        click.triggered = true;
-
-                        if (m_fields->m_hud) {
-                            m_fields->m_hud->registerClick(click.window60Hz);
-                        }
-
-                        playNanGDClickSound(click.window60Hz, settings.cbfEnabled);
-
-                        if (settings.showWorldRings && m_fields->m_worldOverlay) {
-                            CCPoint renderPos = m_player1 ? m_player1->getPosition() : click.worldPos;
-                            spawnClickIndicator(
-                                m_fields->m_worldOverlay,
-                                renderPos,
-                                click.window60Hz,
-                                settings.cbfEnabled
-                            );
-                        }
-                    }
-                    m_fields->m_clickCursor++;
-                }
-            }
-
-            m_fields->m_simInternalCall = true;
-            PlayLayer::update(static_cast<float>(physStep));
-            m_fields->m_simInternalCall = false;
-
+            stepSinglePhysicsTick();
             m_fields->m_stepAccumulator -= physStep;
-            m_fields->m_simTick++;
 
             if ((m_player1 && m_player1->m_isDead) || (m_player2 && m_player2->m_isDead) || m_hasCompletedLevel) {
                 break;
@@ -1526,7 +1602,7 @@ class $modify(FWCPlayLayer, PlayLayer) {
 };
 
 // ============================================================================
-// 7. PEŁNOEKRANOWY EKRAN ANALIZY (FLAlertLayer + % + POTWIERDZENIE + POWTÓRKA)
+// 7. PEŁNOEKRANOWY EKRAN ANALIZY (WIDOCZNY KURSOR + % + POWTÓRKA)
 // ============================================================================
 
 class FullScreenAnalysisLayer : public FLAlertLayer {
@@ -1549,8 +1625,7 @@ private:
     bool m_isConfirmOpen = false;
     bool m_aborted = false;
 
-    std::vector<size_t> m_pendingClickActionIndices;
-    std::vector<AnalyzedClick> m_workingClicks;
+    std::vector<AnalyzedAction> m_workingActions;
     size_t m_evalCursor = 0;
     double m_evalMaxTime = 0.0;
 
@@ -1573,11 +1648,13 @@ public:
         if (!CCLayerColor::initWithColor({12, 15, 24, 255})) return false;
 
         ModSettings::get().isAnalysisScreenOpen = true;
+        PlatformToolbox::showCursor();
 
         auto winSize = CCDirector::sharedDirector()->getWinSize();
         this->setContentSize(winSize);
         this->setID("fwc-fullscreen-analysis");
         this->setTouchEnabled(true);
+        this->setTouchPriority(-500);
         this->setKeypadEnabled(true);
 
         this->m_mainLayer = CCLayer::create();
@@ -1586,6 +1663,7 @@ public:
 
         this->m_buttonMenu = CCMenu::create();
         this->m_buttonMenu->setPosition({0.f, 0.f});
+        this->m_buttonMenu->setTouchPriority(-502);
         this->m_mainLayer->addChild(this->m_buttonMenu, 10);
 
         float cx = winSize.width / 2.f;
@@ -1596,8 +1674,8 @@ public:
         outerFrame->setPosition({cx, cy});
         this->m_mainLayer->addChild(outerFrame, 1);
 
-        m_titleLabel = CCLabelBMFont::create("Analiza klatek makra...", "goldFont.fnt");
-        m_titleLabel->setScale(0.82f);
+        m_titleLabel = CCLabelBMFont::create("Analiza klikow i puszczen...", "goldFont.fnt");
+        m_titleLabel->setScale(0.78f);
         m_titleLabel->setPosition({cx, cy + 84.f});
         this->m_mainLayer->addChild(m_titleLabel, 2);
 
@@ -1647,6 +1725,27 @@ public:
         return true;
     }
 
+    void keyDown(enumKeyCodes key) override {
+        if (m_isConfirmOpen) {
+            if (key == KEY_Escape) onCancelAbort(nullptr);
+            return;
+        }
+        if (m_isFinished) {
+            if (key == KEY_Enter || key == KEY_Space) {
+                onReplayLevel(nullptr);
+                return;
+            }
+            if (key == KEY_Escape) {
+                onExitToLobby(nullptr);
+                return;
+            }
+        } else if (key == KEY_Escape) {
+            onAskAbort(nullptr);
+            return;
+        }
+        FLAlertLayer::keyDown(key);
+    }
+
     void keyBackClicked() override {
         if (m_isConfirmOpen) {
             onCancelAbort(nullptr);
@@ -1654,6 +1753,8 @@ public:
         }
         if (!m_isFinished) {
             onAskAbort(nullptr);
+        } else {
+            onExitToLobby(nullptr);
         }
     }
 
@@ -1664,28 +1765,29 @@ public:
 
         m_percentLabel->setString(fmt::format("{}%", pct).c_str());
         m_barFill->setContentSize({m_barMaxWidth * ratio, 18.f});
-        m_subLabel->setString(fmt::format("Przeanalizowano {} z {} klikniec", current, total).c_str());
+        m_subLabel->setString(fmt::format("Przeanalizowano {} z {} akcji (kliki + puszczenia)", current, total).c_str());
     }
 
-    void finishUI(size_t totalClicks, bool hasValidClicks) {
+    void finishUI(size_t validCount, size_t totalActions, bool hasValid) {
         m_isFinished = true;
         m_abortBtn->setVisible(false);
         m_exitBtn->setVisible(true);
+        PlatformToolbox::showCursor();
 
-        if (hasValidClicks && totalClicks > 0) {
+        if (hasValid && totalActions > 0) {
             m_titleLabel->setString("Analiza zakonczona!");
             m_percentLabel->setString("100%");
             m_percentLabel->setColor({115, 245, 130});
             m_barFill->setContentSize({m_barMaxWidth, 18.f});
             m_subLabel->setString(
-                fmt::format("Gotowe! Przeliczono {} klikniec. Wybierz co dalej:", totalClicks).c_str()
+                fmt::format("Gotowe! Wykryto {} timingow (kliki + puszczenia). Kliknij Powtorka:", validCount).c_str()
             );
             m_replayBtn->setVisible(true);
             auto winSize = CCDirector::sharedDirector()->getWinSize();
             m_replayBtn->setPosition({winSize.width / 2.f - 86.f, winSize.height / 2.f - 94.f});
             m_exitBtn->setPosition({winSize.width / 2.f + 86.f, winSize.height / 2.f - 94.f});
         } else {
-            m_titleLabel->setString("Brak klikniec do analizy");
+            m_titleLabel->setString("Brak akcji do analizy");
             m_percentLabel->setString("0%");
             m_percentLabel->setColor({255, 110, 110});
             m_subLabel->setString("Nie wykryto skokow na tym poziomie (sprawdz FPS lub plik makra).");
@@ -1708,9 +1810,12 @@ public:
                 p->onResume(nullptr);
             }
         }
+        PlatformToolbox::showCursor();
     }
 
     void update(float) override {
+        PlatformToolbox::showCursor();
+
         if (m_aborted || m_isFinished || m_isConfirmOpen) return;
 
         auto pl = PlayLayer::get();
@@ -1729,28 +1834,21 @@ public:
             return;
         }
 
-        // Krok 1: Zbieramy bazowe pozycje wszystkich klikniec z makra
+        // Krok 1: Zbieramy bazowe pozycje wszystkich klikniec oraz puszczen z makra
         if (m_initStage == 1) {
             unpausePlayLayerIfNeeded();
             fwcPL->setSimInternal(true);
 
-            m_pendingClickActionIndices.clear();
-            for (size_t i = 0; i < settings.loadedActions.size(); ++i) {
-                if (settings.loadedActions[i].down) {
-                    m_pendingClickActionIndices.push_back(i);
-                }
-            }
-
-            m_workingClicks = MacroAnalyzer::collectBaseClicks(pl, settings.loadedActions);
+            m_workingActions = MacroAnalyzer::collectBaseActions(pl, settings.loadedActions);
             m_evalCursor = 0;
             m_evalMaxTime = settings.loadedActions.empty() ? 0.0 : (settings.loadedActions.back().time + 0.6);
 
             pl->resetLevel();
             fwcPL->setSimInternal(false);
 
-            size_t total = std::min(m_workingClicks.size(), m_pendingClickActionIndices.size());
+            size_t total = std::min(m_workingActions.size(), settings.loadedActions.size());
             if (total == 0) {
-                finishUI(0, false);
+                finishUI(0, 0, false);
                 return;
             }
 
@@ -1759,8 +1857,8 @@ public:
             return;
         }
 
-        // Krok 2: Stopniowa symulacja okienek klatek z plynna aktualizacja paska %
-        size_t total = std::min(m_workingClicks.size(), m_pendingClickActionIndices.size());
+        // Krok 2: Stopniowa symulacja okienek klatek dla kazdego klika i puszczenia
+        size_t total = std::min(m_workingActions.size(), settings.loadedActions.size());
         size_t maxPerFrame = std::max<size_t>(1, total / 35);
         size_t processedThisFrame = 0;
         auto frameStart = std::chrono::steady_clock::now();
@@ -1768,20 +1866,23 @@ public:
         fwcPL->setSimInternal(true);
         while (m_evalCursor < total && processedThisFrame < maxPerFrame) {
             size_t k = m_evalCursor;
-            size_t actIdx = m_pendingClickActionIndices[k];
-            double nextClickTime = (k + 1 < total)
-                ? m_workingClicks[k + 1].time
-                : (settings.loadedActions[actIdx].time + 0.45);
+            double nextActTime = (k + 1 < total)
+                ? m_workingActions[k + 1].time
+                : (settings.loadedActions[k].time + 0.45);
 
-            m_workingClicks[k].window60Hz = MacroAnalyzer::evaluateSingleClickWindow(
+            double win60 = MacroAnalyzer::evaluateSingleActionWindow(
                 pl,
                 settings.loadedActions,
-                actIdx,
-                nextClickTime,
+                k,
+                nextActTime,
                 m_evalMaxTime,
                 settings.macroFPS,
                 settings.cbfEnabled
             );
+
+            m_workingActions[k].window60Hz = win60;
+            // Akcja liczy sie jako istotny timing jesli okno przetrwania wynosi <= 12 klatek
+            m_workingActions[k].valid = (win60 > 0.0 && win60 <= 12.0);
 
             m_evalCursor++;
             processedThisFrame++;
@@ -1798,12 +1899,17 @@ public:
             pl->resetLevel();
             fwcPL->setSimInternal(false);
 
-            settings.analyzedClicks = m_workingClicks;
-            settings.hasAnalysis = !settings.analyzedClicks.empty();
+            size_t validCount = 0;
+            for (const auto& item : m_workingActions) {
+                if (item.valid) validCount++;
+            }
+
+            settings.analyzedActions = m_workingActions;
+            settings.hasAnalysis = !settings.analyzedActions.empty();
             LevelCacheManager::saveCompletedLevelAnalysis(pl);
             fwcPL->refreshHudLayout();
 
-            finishUI(settings.analyzedClicks.size(), settings.hasAnalysis);
+            finishUI(validCount, settings.analyzedActions.size(), settings.hasAnalysis);
         } else {
             fwcPL->setSimInternal(false);
         }
@@ -1846,6 +1952,7 @@ public:
 
         m_confirmMenu = CCMenu::create();
         m_confirmMenu->setPosition({0.f, 0.f});
+        m_confirmMenu->setTouchPriority(-505);
         m_confirmBackdrop->addChild(m_confirmMenu, 3);
 
         auto yesSpr = ButtonSprite::create("Tak, wyjdz", "goldFont.fnt", "GJ_button_06.png", 0.65f);
@@ -1959,6 +2066,7 @@ protected:
     bool init() override {
         if (!Popup::init(425.f, 310.f)) return false;
 
+        PlatformToolbox::showCursor();
         this->setTitle("Frame Window Counter");
         this->setKeypadEnabled(true);
 
@@ -2030,7 +2138,7 @@ protected:
         m_ringsToggle->setPosition({36.f, winSize.height - 170.f});
         m_buttonMenu->addChild(m_ringsToggle);
 
-        auto ringsLbl = CCLabelBMFont::create("Pokazuj okregi i wartosc klikniecia na ekranie", "bigFont.fnt");
+        auto ringsLbl = CCLabelBMFont::create("Pokazuj okregi/romby (kliki i puszczenia)", "bigFont.fnt");
         ringsLbl->setScale(0.35f);
         ringsLbl->setAnchorPoint({0.f, 0.5f});
         ringsLbl->setPosition({58.f, winSize.height - 170.f});
@@ -2065,8 +2173,8 @@ protected:
         keyBtn->setPosition({330.f, 62.f});
         m_buttonMenu->addChild(keyBtn);
 
-        size_t savedClicksCount = 0;
-        bool hasCache = LevelCacheManager::hasSavedForLevel(PlayLayer::get(), &savedClicksCount);
+        size_t savedValidCount = 0;
+        bool hasCache = LevelCacheManager::hasSavedForLevel(PlayLayer::get(), &savedValidCount);
 
         auto analyzeSpr = ButtonSprite::create("Analizuj Makro na Poziomie", "goldFont.fnt", "GJ_button_01.png", 0.66f);
         auto analyzeBtn = CCMenuItemSpriteExtra::create(analyzeSpr, this, menu_selector(ModPopup::onAnalyzeMacro));
@@ -2117,11 +2225,11 @@ protected:
             m_macroLabel->setString(fmt::format("Makro: {}", fileName).c_str());
         }
 
-        size_t savedClicks = 0;
+        size_t savedValid = 0;
         if (auto pl = PlayLayer::get()) {
-            if (LevelCacheManager::hasSavedForLevel(pl, &savedClicks)) {
+            if (LevelCacheManager::hasSavedForLevel(pl, &savedValid)) {
                 m_cacheInfoLabel->setString(
-                    fmt::format("Zapisana analiza dla tego poziomu: {} klikniec", savedClicks).c_str()
+                    fmt::format("Zapisana analiza dla tego poziomu: {} timingow", savedValid).c_str()
                 );
                 m_cacheInfoLabel->setColor({120, 245, 145});
             } else {
@@ -2262,6 +2370,8 @@ protected:
         if (!pl) return;
 
         if (LevelCacheManager::restoreSavedForLevel(pl)) {
+            ModSettings::get().autoPlayMacro = true;
+            ModSettings::get().save();
             static_cast<FWCPlayLayer*>(pl)->refreshHudLayout();
             pl->resetLevel();
             Notification::create("Wczytano zapisana analize poziomu!", NotificationIcon::Success)->show();
