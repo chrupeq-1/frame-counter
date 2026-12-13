@@ -1812,6 +1812,7 @@ public:
     void onAskAbort(CCObject*) {
         if (m_isConfirmOpen || m_isFinished) return;
         m_isConfirmOpen = true;
+        if (m_abortBtn) m_abortBtn->setEnabled(false);
 
         auto winSize = CCDirector::sharedDirector()->getWinSize();
         float cx = winSize.width / 2.f;
@@ -1856,8 +1857,6 @@ public:
         auto noBtn = CCMenuItemSpriteExtra::create(noSpr, this, menu_selector(FullScreenAnalysisLayer::onCancelAbort));
         noBtn->setPosition({cx + 78.f, cy - 50.f});
         m_confirmMenu->addChild(noBtn);
-
-        this->handleTouchPriority(this);
     }
 
     void onCancelAbort(CCObject*) {
@@ -1866,6 +1865,7 @@ public:
             m_confirmBackdrop = nullptr;
             m_confirmMenu = nullptr;
         }
+        if (m_abortBtn) m_abortBtn->setEnabled(true);
         m_isConfirmOpen = false;
     }
 
