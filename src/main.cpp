@@ -143,7 +143,7 @@ public:
 };
 
 // ============================================================================
-// 2. ZAPISYWANIE I ODCZYT ANALIZY DLA KONKRETNEGO POZIOMU (CACHE)
+// 2. ZAPISYWANIE I ODCZYT ANALIZY DLA KONKRETNEGO POZIOMU (CACHE v2)
 // ============================================================================
 
 class LevelCacheManager {
@@ -158,7 +158,7 @@ public:
     }
 
     static std::string getCacheFilePath() {
-        return std::string((Mod::get()->getSaveDir() / "fwc_level_cache.json").string());
+        return std::string((Mod::get()->getSaveDir() / "fwc_level_cache_v2.json").string());
     }
 
     static matjson::Value loadRoot() {
@@ -358,12 +358,12 @@ private:
         return true;
     }
 
-    // Tryb A: delta spakowana w jednym varincie razem z bitami flag
     bool testPackedVarintLayout(
         size_t startPos,
         uint64_t count,
         int bitMode,
         size_t extraBytes,
+        bool isPlatformer,
         double fps,
         float headerDuration,
         std::vector<MacroAction>& outActions,
@@ -377,6 +377,7 @@ private:
 
         uint64_t currentFrame = 0;
         int downCount = 0;
+        int upCount = 0;
 
         for (uint64_t i = 0; i < count; ++i) {
             uint64_t packed = 0;
@@ -399,25 +400,25 @@ private:
             uint64_t delta = 0;
 
             switch (bitMode) {
-                case 0:
+                case 0: // Standard GDR2 Classic (non-platformer): bit 0 = down, bit 1 = p2, bits 2+ = delta
                     down = (packed & 1) != 0;
                     isP2 = ((packed >> 1) & 1) != 0;
                     btn = 1;
                     delta = packed >> 2;
                     break;
-                case 1:
+                case 1: // Standard GDR2 Platformer: bit 0 = down, bit 1 = p2, bits 2..3 = btn, bits 4+ = delta
                     down = (packed & 1) != 0;
                     isP2 = ((packed >> 1) & 1) != 0;
                     btn = (packed >> 2) & 3;
                     delta = packed >> 4;
                     break;
-                case 2:
+                case 2: // Wariant: bit 0 = down, bits 1..2 = btn, bit 3 = p2, bits 4+ = delta
                     down = (packed & 1) != 0;
                     btn = (packed >> 1) & 3;
                     isP2 = ((packed >> 3) & 1) != 0;
                     delta = packed >> 4;
                     break;
-                case 3:
+                case 3: // Wariant: bit 0 = down, bits 1+ = delta
                     down = (packed & 1) != 0;
                     isP2 = false;
                     btn = 1;
@@ -432,6 +433,8 @@ private:
 
             if (btn == 0 || btn == 1) {
                 if (down) downCount++;
+                else upCount++;
+
                 MacroAction act;
                 act.frame = static_cast<int>(currentFrame);
                 act.time = static_cast<double>(currentFrame) / fps;
@@ -442,17 +445,28 @@ private:
         }
 
         if (downCount == 0 || candidate.empty()) return false;
+        if (std::abs(downCount - upCount) > 2) return false;
 
         double lastTime = candidate.back().time;
         if (headerDuration > 0.25f) {
-            if (lastTime > static_cast<double>(headerDuration) + 4.0) return false;
-            if (lastTime < static_cast<double>(headerDuration) * 0.10) return false;
+            if (lastTime > static_cast<double>(headerDuration) + 3.0) return false;
+            if (lastTime < static_cast<double>(headerDuration) * 0.15) return false;
         }
 
         double score = 100.0;
-        if (pos == m_buf.size()) score += 60.0;
+        // Kluczowe: w GDR2 strumien inputow konczy sie dokladnie na koncu pliku!
+        if (pos == m_buf.size()) {
+            score += 1000.0;
+        } else {
+            return false;
+        }
+
+        // Dopasowanie trybu platformer/classic z naglowka
+        if (!isPlatformer && bitMode == 0) score += 250.0;
+        if (isPlatformer && bitMode == 1) score += 250.0;
+
         if (headerDuration > 0.25f) {
-            score -= std::abs(lastTime - static_cast<double>(headerDuration));
+            score -= std::abs(lastTime - static_cast<double>(headerDuration)) * 10.0;
         }
 
         outActions = std::move(candidate);
@@ -460,7 +474,6 @@ private:
         return true;
     }
 
-    // Tryb B: 1 bajt flag + osobny varint frame_delta (format GDR2 v2.1+)
     bool testByteFlagsLayout(
         size_t startPos,
         uint64_t count,
@@ -479,6 +492,7 @@ private:
 
         uint64_t currentFrame = 0;
         int downCount = 0;
+        int upCount = 0;
 
         for (uint64_t i = 0; i < count; ++i) {
             if (pos >= m_buf.size()) return false;
@@ -517,6 +531,8 @@ private:
 
             if (btn == 0 || btn == 1) {
                 if (down) downCount++;
+                else upCount++;
+
                 MacroAction act;
                 act.frame = static_cast<int>(currentFrame);
                 act.time = static_cast<double>(currentFrame) / fps;
@@ -527,17 +543,18 @@ private:
         }
 
         if (downCount == 0 || candidate.empty()) return false;
+        if (std::abs(downCount - upCount) > 2) return false;
+        if (pos != m_buf.size()) return false;
 
         double lastTime = candidate.back().time;
         if (headerDuration > 0.25f) {
-            if (lastTime > static_cast<double>(headerDuration) + 4.0) return false;
-            if (lastTime < static_cast<double>(headerDuration) * 0.10) return false;
+            if (lastTime > static_cast<double>(headerDuration) + 3.0) return false;
+            if (lastTime < static_cast<double>(headerDuration) * 0.15) return false;
         }
 
-        double score = 105.0;
-        if (pos == m_buf.size()) score += 60.0;
+        double score = 950.0;
         if (headerDuration > 0.25f) {
-            score -= std::abs(lastTime - static_cast<double>(headerDuration));
+            score -= std::abs(lastTime - static_cast<double>(headerDuration)) * 10.0;
         }
 
         outActions = std::move(candidate);
@@ -597,6 +614,7 @@ public:
         size_t afterMetaPos = m_pos;
         std::vector<size_t> candidateOffsets;
 
+        // Wariant 1: Extensions + Deaths + Inputs
         {
             m_pos = afterMetaPos;
             uint64_t extCount = 0;
@@ -620,6 +638,7 @@ public:
             }
         }
 
+        // Wariant 2: Deaths + Inputs
         {
             m_pos = afterMetaPos;
             uint64_t deathCount = 0;
@@ -631,6 +650,7 @@ public:
             if (ok) candidateOffsets.push_back(m_pos);
         }
 
+        // Wariant 3: Bezposrednio Inputs
         candidateOffsets.push_back(afterMetaPos);
 
         const size_t extraBytesCandidates[] = {
@@ -651,7 +671,7 @@ public:
                 for (int bitMode = 0; bitMode <= 3; ++bitMode) {
                     std::vector<MacroAction> actions;
                     double score = 0.0;
-                    if (testPackedVarintLayout(streamStart, inputCount, bitMode, extra, fpsInOut, duration, actions, score)) {
+                    if (testPackedVarintLayout(streamStart, inputCount, bitMode, extra, platformer != 0, fpsInOut, duration, actions, score)) {
                         if (score > bestScore) {
                             bestScore = score;
                             bestActions = std::move(actions);
@@ -1209,7 +1229,7 @@ public:
         playLayer->resetLevel();
 
         constexpr double physStep = 1.0 / 240.0;
-        double maxTime = actions.back().time + 0.75;
+        double maxTime = actions.back().time + 1.5;
         uint64_t tick = 0;
         size_t cursor = 0;
         int actionCounter = 0;
@@ -1256,7 +1276,7 @@ public:
         double baseTime = actions[actIdx].time;
         bool isDown = actions[actIdx].down;
         bool isP2 = actions[actIdx].player2;
-        double evalEndTime = std::min(maxTime, std::max(baseTime + 0.75, nextActionTime + 0.30));
+        double evalEndTime = std::min(maxTime, std::max(baseTime + 1.5, nextActionTime + 0.8));
 
         double earliestBound = std::max(0.0, baseTime - maxWindowSec);
         double latestBound = baseTime + maxWindowSec;
@@ -1503,7 +1523,7 @@ public:
 };
 
 // ============================================================================
-// 6. RYSOWANIE ZNACZNIKÓW (OKRĄG = KLIK, ROMB = PUSZCZENIE), DŹWIĘKI I KONTROLER
+// 6. RYSOWANIE GŁADKICH, MAŁYCH KÓŁEK (KLIK I PUSZCZENIE), DŹWIĘKI I KONTROLER
 // ============================================================================
 
 static void playNanGDClickSound(double window60Hz, bool cbfEnabled) {
@@ -1525,7 +1545,7 @@ static void playNanGDClickSound(double window60Hz, bool cbfEnabled) {
     }
 }
 
-static void spawnActionIndicator(CCNode* parentLayer, CCPoint pos, double window60Hz, bool cbfEnabled, bool isRelease) {
+static void spawnActionCircle(CCNode* parentLayer, CCPoint pos, double window60Hz, bool cbfEnabled) {
     if (!parentLayer) return;
 
     ccColor3B color = ModSettings::getColorForWindow(window60Hz, cbfEnabled);
@@ -1533,32 +1553,25 @@ static void spawnActionIndicator(CCNode* parentLayer, CCPoint pos, double window
     container->setPosition(pos);
     container->setZOrder(500);
 
+    // Male, idealnie gladkie koleczko (zarowno dla klikniecia jak i puszczenia)
+    constexpr int segments = 48;
+    constexpr float radius = 7.5f;
+    constexpr float pi = 3.14159265358979323846f;
+
+    CCPoint verts[segments];
+    for (int i = 0; i < segments; ++i) {
+        float angle = (2.f * pi * i) / segments;
+        verts[i] = {std::cos(angle) * radius, std::sin(angle) * radius};
+    }
+
     auto drawNode = CCDrawNode::create();
+    ccColor4F transparent = {0.f, 0.f, 0.f, 0.f};
     ccColor4F blackBorder = {0.f, 0.f, 0.f, 1.f};
     ccColor4F innerColor = {color.r / 255.f, color.g / 255.f, color.b / 255.f, 1.f};
 
-    if (!isRelease) {
-        constexpr int segments = 48;
-        constexpr float radius = 15.5f;
-        constexpr float pi = 3.14159265358979323846f;
-        for (int i = 0; i < segments; ++i) {
-            float a1 = (2.f * pi * i) / segments;
-            float a2 = (2.f * pi * (i + 1)) / segments;
-            CCPoint p1 = {std::cos(a1) * radius, std::sin(a1) * radius};
-            CCPoint p2 = {std::cos(a2) * radius, std::sin(a2) * radius};
-            drawNode->drawSegment(p1, p2, 3.6f, blackBorder);
-            drawNode->drawSegment(p1, p2, 2.1f, innerColor);
-        }
-    } else {
-        constexpr float r = 16.5f;
-        CCPoint pts[4] = {{0.f, r}, {r, 0.f}, {0.f, -r}, {-r, 0.f}};
-        for (int i = 0; i < 4; ++i) {
-            CCPoint p1 = pts[i];
-            CCPoint p2 = pts[(i + 1) % 4];
-            drawNode->drawSegment(p1, p2, 3.6f, blackBorder);
-            drawNode->drawSegment(p1, p2, 2.1f, innerColor);
-        }
-    }
+    // Ciagly zamkniety wielokat: najpierw czarna obwodka, potem kolorowy srodek
+    drawNode->drawPolygon(verts, segments, transparent, 2.0f, blackBorder);
+    drawNode->drawPolygon(verts, segments, transparent, 1.1f, innerColor);
     container->addChild(drawNode, 1);
 
     std::string text = cbfEnabled
@@ -1567,14 +1580,14 @@ static void spawnActionIndicator(CCNode* parentLayer, CCPoint pos, double window
 
     auto label = CCLabelBMFont::create(text.c_str(), "bigFont.fnt");
     label->setAnchorPoint({1.f, 0.5f});
-    label->setPosition({-22.f, 0.f});
-    label->setScale(0.45f);
+    label->setPosition({-12.f, 0.f});
+    label->setScale(0.36f);
     label->setColor(color);
     container->addChild(label, 2);
 
     container->setScale(0.75f);
     container->runAction(CCSequence::create(
-        CCEaseBackOut::create(CCScaleTo::create(0.14f, 1.0f)),
+        CCEaseBackOut::create(CCScaleTo::create(0.12f, 1.0f)),
         CCDelayTime::create(2.0f),
         CCCallFunc::create(container, callfunc_selector(CCNode::removeFromParent)),
         nullptr
@@ -1638,7 +1651,6 @@ class $modify(FWCBaseGameLayer, GJBaseGameLayer) {
         auto& ctrl = PlaybackController::get();
         auto pl = PlayLayer::get();
 
-        // Obslugujemy wylacznie aktywny PlayLayer (nie edytor)
         if (!pl || static_cast<GJBaseGameLayer*>(pl) != this) {
             GJBaseGameLayer::update(dt);
             return;
@@ -1654,7 +1666,6 @@ class $modify(FWCBaseGameLayer, GJBaseGameLayer) {
             return;
         }
 
-        // Czekamy az poziom faktycznie wystartuje (po animacji wejscia)
         if (!this->m_started) {
             GJBaseGameLayer::update(dt);
             return;
@@ -1685,7 +1696,6 @@ class $modify(FWCBaseGameLayer, GJBaseGameLayer) {
         while (ctrl.stepAccumulator >= physStep - 1e-8) {
             double simTime = static_cast<double>(ctrl.simTick) * physStep;
 
-            // 1. Wykonanie klikniecia / puszczenia makra PRZED krokiem fizyki
             if (settings.autoPlayMacro && !settings.loadedActions.empty()) {
                 while (ctrl.macroCursor < settings.loadedActions.size() &&
                        settings.loadedActions[ctrl.macroCursor].time <= simTime + 1e-7) {
@@ -1698,7 +1708,6 @@ class $modify(FWCBaseGameLayer, GJBaseGameLayer) {
                 }
             }
 
-            // 2. Wyzwalanie okregow / rombow z liczba klatek przezycia
             if (settings.hasAnalysis && !settings.analyzedActions.empty()) {
                 while (ctrl.analyzedCursor < settings.analyzedActions.size() &&
                        settings.analyzedActions[ctrl.analyzedCursor].time <= simTime + 1e-7) {
@@ -1714,12 +1723,11 @@ class $modify(FWCBaseGameLayer, GJBaseGameLayer) {
 
                         if (settings.showWorldRings && ctrl.worldOverlay) {
                             CCPoint renderPos = this->m_player1 ? this->m_player1->getPosition() : item.worldPos;
-                            spawnActionIndicator(
+                            spawnActionCircle(
                                 ctrl.worldOverlay,
                                 renderPos,
                                 item.window60Hz,
-                                settings.cbfEnabled,
-                                item.isRelease
+                                settings.cbfEnabled
                             );
                         }
                     }
@@ -1727,7 +1735,6 @@ class $modify(FWCBaseGameLayer, GJBaseGameLayer) {
                 }
             }
 
-            // 3. Dokladny krok fizyki 1/240s
             ctrl.simInternalCall = true;
             GJBaseGameLayer::update(static_cast<float>(physStep));
             ctrl.simInternalCall = false;
@@ -1772,7 +1779,6 @@ class $modify(FWCPlayLayer, PlayLayer) {
         } else {
             settings.hasAnalysis = false;
             settings.analyzedActions.clear();
-            // Jesli uzytkownik ma zapisana sciezke do makra, ladujemy je automatycznie
             if (!settings.macroPath.empty() && settings.loadedActions.empty()) {
                 std::string err, fmtName;
                 MacroAnalyzer::loadMacroFile(settings.macroPath, settings.macroFPS, settings.loadedActions, fmtName, err);
@@ -2046,7 +2052,7 @@ public:
 
             m_workingActions = MacroAnalyzer::collectBaseActions(pl, settings.loadedActions);
             m_evalCursor = 0;
-            m_evalMaxTime = settings.loadedActions.empty() ? 0.0 : (settings.loadedActions.back().time + 0.75);
+            m_evalMaxTime = settings.loadedActions.empty() ? 0.0 : (settings.loadedActions.back().time + 1.5);
 
             pl->handleButton(false, 1, true);
             pl->handleButton(false, 1, false);
@@ -2074,7 +2080,7 @@ public:
             size_t k = m_evalCursor;
             double nextActTime = (k + 1 < total)
                 ? m_workingActions[k + 1].time
-                : (settings.loadedActions[k].time + 0.45);
+                : (settings.loadedActions[k].time + 0.50);
 
             double win60 = MacroAnalyzer::evaluateSingleActionWindow(
                 pl,
@@ -2344,7 +2350,7 @@ protected:
         m_ringsToggle->setPosition({36.f, winSize.height - 170.f});
         m_buttonMenu->addChild(m_ringsToggle);
 
-        auto ringsLbl = CCLabelBMFont::create("Pokazuj okregi/romby (kliki i puszczenia)", "bigFont.fnt");
+        auto ringsLbl = CCLabelBMFont::create("Pokazuj koleczka przy klikach i puszczeniach", "bigFont.fnt");
         ringsLbl->setScale(0.35f);
         ringsLbl->setAnchorPoint({0.f, 0.5f});
         ringsLbl->setPosition({58.f, winSize.height - 170.f});
@@ -2411,10 +2417,9 @@ protected:
                 settings.macroFPS = fps;
                 settings.detectedFormat = fmtName;
                 m_fpsInput->setString(fmt::format("{}", static_cast<int>(std::round(fps))));
-                size_t clickCount = 0;
-                for (const auto& a : settings.loadedActions) if (a.down) clickCount++;
+                double dur = settings.loadedActions.empty() ? 0.0 : settings.loadedActions.back().time;
                 m_statusLabel->setString(
-                    fmt::format("[{}] Wczytano {} klikniec ({} FPS)!", fmtName, clickCount, static_cast<int>(std::round(fps))).c_str()
+                    fmt::format("[{}] {} akcji | {} FPS | czas: {:.2f}s", fmtName, settings.loadedActions.size(), static_cast<int>(std::round(fps)), dur).c_str()
                 );
                 m_statusLabel->setColor({115, 245, 130});
                 PlaybackController::get().refreshHud();
@@ -2511,12 +2516,10 @@ protected:
                     settings.autoPlayMacro = true;
                     self->m_autoPlayToggle->toggle(true);
 
-                    size_t clickCount = 0;
-                    for (const auto& a : settings.loadedActions) if (a.down) clickCount++;
-
+                    double dur = settings.loadedActions.empty() ? 0.0 : settings.loadedActions.back().time;
                     std::string msg = fmt::format(
-                        "[{}] Zaladowano {} klikniec ({} FPS)!",
-                        fmtName, clickCount, static_cast<int>(std::round(fps))
+                        "[{}] {} akcji | {} FPS | czas: {:.2f}s",
+                        fmtName, settings.loadedActions.size(), static_cast<int>(std::round(fps)), dur
                     );
                     self->m_statusLabel->setString(msg.c_str());
                     self->m_statusLabel->setColor({115, 245, 130});
@@ -2611,7 +2614,6 @@ protected:
         }
         settings.detectedFormat = fmtName;
 
-        // Odpauzowujemy gre i restartujemy poziom z aktywnym makrem
         if (auto scene = CCDirector::sharedDirector()->getRunningScene()) {
             CCArrayExt<CCNode*> children = scene->getChildren();
             std::vector<PauseLayer*> pauseLayers;
