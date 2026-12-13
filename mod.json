@@ -1,0 +1,14 @@
+{
+    "geode": "6.1.0",
+    "gd": {
+        "win": "*",
+        "android": "*",
+        "mac": "*",
+        "ios": "*"
+    },
+    "id": "chrupeq.frame-window-counter",
+    "name": "Frame Window Counter",
+    "version": "v1.0.0",
+    "developer": "chrupeq",
+    "description": "Dokladny licznik frame window (CBF oraz Non-CBF) analizujacy trudnosc klikniec z makra."
+}
