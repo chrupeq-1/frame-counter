@@ -1731,8 +1731,7 @@ public:
             this->removeFromParent();
             return;
         }
-        auto fwcPL = typeinfo_cast<FWCPlayLayer*>(pl);
-        if (!fwcPL) return;
+        auto fwcPL = static_cast<FWCPlayLayer*>(pl);
 
         auto& settings = ModSettings::get();
 
@@ -1885,9 +1884,7 @@ public:
 
         auto pl = PlayLayer::get();
         if (pl) {
-            if (auto fwcPL = typeinfo_cast<FWCPlayLayer*>(pl)) {
-                fwcPL->setSimInternal(false);
-            }
+            static_cast<FWCPlayLayer*>(pl)->setSimInternal(false);
             unpausePlayLayerIfNeeded();
         }
 
@@ -1905,10 +1902,9 @@ public:
 
         auto pl = PlayLayer::get();
         if (pl) {
-            if (auto fwcPL = typeinfo_cast<FWCPlayLayer*>(pl)) {
-                fwcPL->setSimInternal(false);
-                fwcPL->refreshHudLayout();
-            }
+            auto fwcPL = static_cast<FWCPlayLayer*>(pl);
+            fwcPL->setSimInternal(false);
+            fwcPL->refreshHudLayout();
             unpausePlayLayerIfNeeded();
         }
 
@@ -1924,9 +1920,7 @@ public:
 
         auto pl = PlayLayer::get();
         if (pl) {
-            if (auto fwcPL = typeinfo_cast<FWCPlayLayer*>(pl)) {
-                fwcPL->setSimInternal(false);
-            }
+            static_cast<FWCPlayLayer*>(pl)->setSimInternal(false);
             unpausePlayLayerIfNeeded();
         }
 
@@ -2222,9 +2216,7 @@ protected:
         settings.save();
 
         if (auto pl = PlayLayer::get()) {
-            if (auto fwcPL = typeinfo_cast<FWCPlayLayer*>(pl)) {
-                fwcPL->refreshHudLayout();
-            }
+            static_cast<FWCPlayLayer*>(pl)->refreshHudLayout();
         }
     }
 
@@ -2275,9 +2267,7 @@ protected:
         if (!pl) return;
 
         if (LevelCacheManager::restoreSavedForLevel(pl)) {
-            if (auto fwcPL = typeinfo_cast<FWCPlayLayer*>(pl)) {
-                fwcPL->refreshHudLayout();
-            }
+            static_cast<FWCPlayLayer*>(pl)->refreshHudLayout();
             pl->resetLevel();
             Notification::create("Wczytano zapisana analize poziomu!", NotificationIcon::Success)->show();
             this->onClose(nullptr);
