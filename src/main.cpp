@@ -814,7 +814,7 @@ protected:
         updateLabels();
     }
 
-    void keyDown(enumKeyCodes key) override {
+    void keyDown(enumKeyCodes key, double p1) override {
         if (m_listeningForKey) {
             if (key != KEY_None && key != KEY_Unknown) {
                 ModSettings::get().toggleKey = key;
@@ -830,7 +830,7 @@ protected:
             return;
         }
 
-        Popup::keyDown(key);
+        Popup::keyDown(key, p1);
     }
 
     void onAnalyzeMacro(CCObject*) {
@@ -944,8 +944,8 @@ class $modify(FWCPlayLayer, PlayLayer) {
         bool m_isAnalyzing = false;
     };
 
-    bool init(GJGameLevel* level, bool useReplay, bool dontCreateObjects) {
-        if (!PlayLayer::init(level, useReplay, dontCreateObjects)) return false;
+    bool init(GJGameLevel* level, bool dontCreateObjects) {
+        if (!PlayLayer::init(level, dontCreateObjects)) return false;
 
         ModSettings::get().loadFromSaved();
 
