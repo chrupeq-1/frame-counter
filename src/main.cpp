@@ -7,6 +7,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -59,7 +60,6 @@ public:
     std::vector<MacroAction> loadedActions;
     std::vector<AnalyzedClick> analyzedClicks;
     bool hasAnalysis = false;
-    bool requestLiveAnalysis = false;
 
     static ModSettings& get() {
         static ModSettings instance;
@@ -284,7 +284,6 @@ public:
         settings.loadedActions = std::move(restoredActions);
         settings.analyzedClicks = std::move(restoredClicks);
         settings.hasAnalysis = true;
-        settings.requestLiveAnalysis = false;
         return true;
     }
 };
@@ -349,7 +348,6 @@ private:
         return true;
     }
 
-    // Sprawdza wariant kodowania pakietu wejścia GDR2 i ocenia zgodność z czasem trwania nagrania
     bool testStreamLayout(
         size_t startPos,
         uint64_t count,
@@ -391,25 +389,25 @@ private:
             uint64_t delta = 0;
 
             switch (bitMode) {
-                case 0: // GDR2 klasyczny: bit 0 = down, bit 1 = p2, reszta = delta
+                case 0:
                     down = (packed & 1) != 0;
                     isP2 = ((packed >> 1) & 1) != 0;
                     btn = 1;
                     delta = packed >> 2;
                     break;
-                case 1: // GDR2 platformer/4-bit: bit 0 = down, bit 1 = p2, bity 2..3 = btn, reszta = delta
+                case 1:
                     down = (packed & 1) != 0;
                     isP2 = ((packed >> 1) & 1) != 0;
                     btn = (packed >> 2) & 3;
                     delta = packed >> 4;
                     break;
-                case 2: // GDR2 alternatywny: bit 0 = down, bity 1..2 = btn, bit 3 = p2, reszta = delta
+                case 2:
                     down = (packed & 1) != 0;
                     btn = (packed >> 1) & 3;
                     isP2 = ((packed >> 3) & 1) != 0;
                     delta = packed >> 4;
                     break;
-                case 3: // GDR2 1-bit: bit 0 = down, reszta = delta
+                case 3:
                     down = (packed & 1) != 0;
                     isP2 = false;
                     btn = 1;
@@ -436,7 +434,6 @@ private:
         }
 
         if (downCount == 0 || candidate.size() < 2) return false;
-        // Liczba naciśnięć i puszczeń przycisku musi się zgadzać (różnica co najwyżej 2)
         if (std::abs(downCount - upCount) > 2) return false;
 
         double lastTime = candidate.back().time;
@@ -508,7 +505,6 @@ public:
         size_t afterMetaPos = m_pos;
         std::vector<size_t> candidateOffsets;
 
-        // Wariant A: po levelName występuje najpierw licznik rozszerzeń (extensions), potem deaths, potem inputs
         {
             m_pos = afterMetaPos;
             uint64_t extCount = 0;
@@ -532,7 +528,6 @@ public:
             }
         }
 
-        // Wariant B: bezpośrednio po levelName występuje deaths, potem inputs (rozszerzenia są na końcu pliku)
         {
             m_pos = afterMetaPos;
             uint64_t deathCount = 0;
@@ -544,7 +539,6 @@ public:
             if (ok) candidateOffsets.push_back(m_pos);
         }
 
-        // Wariant C: bezpośrednio po levelName występuje tablica inputs
         candidateOffsets.push_back(afterMetaPos);
 
         const size_t extraBytesCandidates[] = {
@@ -581,13 +575,7 @@ public:
             return true;
         }
 
-        // Diagnostyczny podgląd pierwszych bajtów danych w razie nietypowego rozszerzenia
-        std::string hexPreview;
-        size_t previewLen = std::min<size_t>(16, m_buf.size() - afterMetaPos);
-        for (size_t i = 0; i < previewLen; ++i) {
-            hexPreview += fmt::format("{:02X}", m_buf[afterMetaPos + i]);
-        }
-        outError = fmt::format("GDR2 (v{}, dur={:.1f}s): {}", version, duration, hexPreview);
+        outError = fmt::format("GDR2 (v{}): nie udalo sie odczytac klikniec.", version);
         return false;
     }
 };
@@ -1305,27 +1293,271 @@ public:
 };
 
 // ============================================================================
-// 6. NAKŁADKA POSTĘPU ANALIZY NA EKRANIE POZIOMU (% + ODPAL / WYJDZ)
+// 6. RYSOWANIE OKRĘGÓW, DŹWIĘKI NAN_GD I HOOKI PLAYLAYER
 // ============================================================================
 
-class AnalysisProgressOverlay : public CCLayerColor {
+static void playNanGDClickSound(double window60Hz, bool cbfEnabled) {
+    if (!ModSettings::get().playClickSounds) return;
+
+    auto engine = FMODAudioEngine::sharedEngine();
+    if (!engine) return;
+
+    double val = cbfEnabled ? window60Hz : std::round(window60Hz);
+
+    if (val <= 1.0001) {
+        engine->playEffect("crystal01.ogg", 1.15f, 1.0f, 1.0f);
+    } else if (val <= 2.0001) {
+        engine->playEffect("gold01.ogg", 1.05f, 1.0f, 0.90f);
+    } else if (val <= 4.0001) {
+        engine->playEffect("counter003.ogg", 1.30f, 1.0f, 0.70f);
+    } else {
+        engine->playEffect("counter003.ogg", 1.00f, 1.0f, 0.40f);
+    }
+}
+
+static void spawnClickIndicator(CCNode* parentLayer, CCPoint pos, double window60Hz, bool cbfEnabled) {
+    if (!parentLayer) return;
+
+    ccColor3B color = ModSettings::getColorForWindow(window60Hz, cbfEnabled);
+    auto container = CCNode::create();
+    container->setPosition(pos);
+    container->setZOrder(500);
+
+    auto drawNode = CCDrawNode::create();
+    constexpr int segments = 48;
+    constexpr float radius = 15.5f;
+    constexpr float pi = 3.14159265358979323846f;
+
+    ccColor4F blackBorder = {0.f, 0.f, 0.f, 1.f};
+    ccColor4F innerColor = {color.r / 255.f, color.g / 255.f, color.b / 255.f, 1.f};
+
+    for (int i = 0; i < segments; ++i) {
+        float a1 = (2.f * pi * i) / segments;
+        float a2 = (2.f * pi * (i + 1)) / segments;
+        CCPoint p1 = {std::cos(a1) * radius, std::sin(a1) * radius};
+        CCPoint p2 = {std::cos(a2) * radius, std::sin(a2) * radius};
+
+        drawNode->drawSegment(p1, p2, 3.6f, blackBorder);
+        drawNode->drawSegment(p1, p2, 2.1f, innerColor);
+    }
+    container->addChild(drawNode, 1);
+
+    std::string text = cbfEnabled
+        ? fmt::format("{:.2f}", window60Hz)
+        : fmt::format("{}", static_cast<int>(std::round(window60Hz)));
+
+    auto label = CCLabelBMFont::create(text.c_str(), "bigFont.fnt");
+    label->setAnchorPoint({1.f, 0.5f});
+    label->setPosition({-22.f, 0.f});
+    label->setScale(0.45f);
+    label->setColor(color);
+    container->addChild(label, 2);
+
+    container->setScale(0.75f);
+    container->runAction(CCSequence::create(
+        CCEaseBackOut::create(CCScaleTo::create(0.14f, 1.0f)),
+        CCDelayTime::create(2.0f),
+        CCCallFunc::create(container, callfunc_selector(CCNode::removeFromParent)),
+        nullptr
+    ));
+
+    parentLayer->addChild(container);
+}
+
+class $modify(FWCPlayLayer, PlayLayer) {
+    struct Fields {
+        CounterHUD* m_hud = nullptr;
+        CCNode* m_worldOverlay = nullptr;
+
+        double m_stepAccumulator = 0.0;
+        uint64_t m_simTick = 0;
+        size_t m_macroCursor = 0;
+        size_t m_clickCursor = 0;
+
+        bool m_simInternalCall = false;
+    };
+
+    void setSimInternal(bool internal) {
+        m_fields->m_simInternalCall = internal;
+    }
+
+    void refreshHudLayout() {
+        if (m_fields->m_hud) {
+            m_fields->m_hud->rebuildLayout(ModSettings::get().cbfEnabled);
+        }
+    }
+
+    bool init(GJGameLevel* level, bool dontCreateObjects) {
+        if (!PlayLayer::init(level, dontCreateObjects)) return false;
+
+        ModSettings::get().loadFromSaved();
+
+        auto hud = CounterHUD::create();
+        hud->setID("frame-window-hud");
+        this->addChild(hud);
+        m_fields->m_hud = hud;
+
+        auto overlay = CCNode::create();
+        overlay->setID("frame-window-world-overlay");
+        overlay->setZOrder(999);
+        if (m_objectLayer) {
+            m_objectLayer->addChild(overlay);
+        }
+        m_fields->m_worldOverlay = overlay;
+
+        if (LevelCacheManager::restoreSavedForLevel(this)) {
+            hud->rebuildLayout(ModSettings::get().cbfEnabled);
+        } else {
+            ModSettings::get().hasAnalysis = false;
+            ModSettings::get().analyzedClicks.clear();
+        }
+
+        return true;
+    }
+
+    void resetLevel() {
+        PlayLayer::resetLevel();
+
+        if (m_fields->m_simInternalCall) return;
+
+        m_fields->m_stepAccumulator = 0.0;
+        m_fields->m_simTick = 0;
+        m_fields->m_macroCursor = 0;
+        m_fields->m_clickCursor = 0;
+
+        if (m_player1) m_player1->releaseButton(PlayerButton::Jump);
+        if (m_player2) m_player2->releaseButton(PlayerButton::Jump);
+
+        for (auto& click : ModSettings::get().analyzedClicks) {
+            click.triggered = false;
+        }
+
+        if (m_fields->m_hud) {
+            m_fields->m_hud->resetCounts();
+        }
+        if (m_fields->m_worldOverlay) {
+            m_fields->m_worldOverlay->removeAllChildren();
+        }
+    }
+
+    void update(float dt) {
+        if (m_fields->m_simInternalCall) {
+            PlayLayer::update(dt);
+            return;
+        }
+
+        // Gdy otwarty jest pelnoekranowy ekran analizy, zatrzymujemy rozgrywke
+        if (auto scene = CCDirector::sharedDirector()->getRunningScene()) {
+            if (scene->getChildByID("fwc-fullscreen-analysis")) {
+                return;
+            }
+        }
+
+        auto& settings = ModSettings::get();
+
+        bool dead = (m_player1 && m_player1->m_isDead) || (m_player2 && m_player2->m_isDead);
+        if (dead || m_hasCompletedLevel) {
+            PlayLayer::update(dt);
+            return;
+        }
+
+        constexpr double physStep = 1.0 / 240.0;
+        m_fields->m_stepAccumulator += static_cast<double>(dt);
+
+        if (m_fields->m_stepAccumulator > 0.1) {
+            m_fields->m_stepAccumulator = 0.1;
+        }
+
+        while (m_fields->m_stepAccumulator >= physStep - 1e-8) {
+            double simTime = static_cast<double>(m_fields->m_simTick) * physStep;
+
+            if (settings.autoPlayMacro && !settings.loadedActions.empty()) {
+                while (m_fields->m_macroCursor < settings.loadedActions.size() &&
+                       settings.loadedActions[m_fields->m_macroCursor].time <= simTime + 1e-7) {
+                    const auto& act = settings.loadedActions[m_fields->m_macroCursor];
+                    PlayerObject* p = act.player2 ? m_player2 : m_player1;
+                    if (p) {
+                        if (act.down) p->pushButton(PlayerButton::Jump);
+                        else p->releaseButton(PlayerButton::Jump);
+                    }
+                    m_fields->m_macroCursor++;
+                }
+            }
+
+            if (settings.hasAnalysis && !settings.analyzedClicks.empty()) {
+                while (m_fields->m_clickCursor < settings.analyzedClicks.size() &&
+                       settings.analyzedClicks[m_fields->m_clickCursor].time <= simTime + 1e-7) {
+                    auto& click = settings.analyzedClicks[m_fields->m_clickCursor];
+                    if (!click.triggered && click.valid) {
+                        click.triggered = true;
+
+                        if (m_fields->m_hud) {
+                            m_fields->m_hud->registerClick(click.window60Hz);
+                        }
+
+                        playNanGDClickSound(click.window60Hz, settings.cbfEnabled);
+
+                        if (settings.showWorldRings && m_fields->m_worldOverlay) {
+                            CCPoint renderPos = m_player1 ? m_player1->getPosition() : click.worldPos;
+                            spawnClickIndicator(
+                                m_fields->m_worldOverlay,
+                                renderPos,
+                                click.window60Hz,
+                                settings.cbfEnabled
+                            );
+                        }
+                    }
+                    m_fields->m_clickCursor++;
+                }
+            }
+
+            m_fields->m_simInternalCall = true;
+            PlayLayer::update(static_cast<float>(physStep));
+            m_fields->m_simInternalCall = false;
+
+            m_fields->m_stepAccumulator -= physStep;
+            m_fields->m_simTick++;
+
+            if ((m_player1 && m_player1->m_isDead) || (m_player2 && m_player2->m_isDead) || m_hasCompletedLevel) {
+                break;
+            }
+        }
+    }
+};
+
+// ============================================================================
+// 7. PEŁNOEKRANOWY EKRAN ANALIZY (% + POTWIERDZENIE WYJŚCIA + POWTÓRKA / WYJDŹ)
+// ============================================================================
+
+class FullScreenAnalysisLayer : public CCLayerColor {
 private:
     CCLabelBMFont* m_titleLabel = nullptr;
     CCLabelBMFont* m_percentLabel = nullptr;
     CCLabelBMFont* m_subLabel = nullptr;
     CCLayerColor* m_barFill = nullptr;
-    CCMenu* m_menu = nullptr;
-    CCMenuItemSpriteExtra* m_cancelBtn = nullptr;
-    CCMenuItemSpriteExtra* m_startBtn = nullptr;
+
+    CCMenu* m_mainMenu = nullptr;
+    CCMenuItemSpriteExtra* m_abortBtn = nullptr;
+    CCMenuItemSpriteExtra* m_replayBtn = nullptr;
     CCMenuItemSpriteExtra* m_exitBtn = nullptr;
 
-    float m_barMaxWidth = 260.f;
-    bool m_cancelled = false;
-    bool m_finished = false;
+    CCLayerColor* m_confirmBackdrop = nullptr;
+    CCMenu* m_confirmMenu = nullptr;
+
+    float m_barMaxWidth = 360.f;
+    int m_initStage = 0;
+    bool m_isFinished = false;
+    bool m_isConfirmOpen = false;
+    bool m_aborted = false;
+
+    std::vector<size_t> m_pendingClickActionIndices;
+    std::vector<AnalyzedClick> m_workingClicks;
+    size_t m_evalCursor = 0;
+    double m_evalMaxTime = 0.0;
 
 public:
-    static AnalysisProgressOverlay* create() {
-        auto ret = new AnalysisProgressOverlay();
+    static FullScreenAnalysisLayer* create() {
+        auto ret = new FullScreenAnalysisLayer();
         if (ret && ret->init()) {
             ret->autorelease();
             return ret;
@@ -1335,117 +1567,379 @@ public:
     }
 
     bool init() override {
-        if (!CCLayerColor::initWithColor({0, 0, 0, 185})) return false;
+        if (!CCLayerColor::initWithColor({12, 15, 24, 255})) return false;
 
         auto winSize = CCDirector::sharedDirector()->getWinSize();
-        this->setZOrder(500);
-
-        auto panel = CCScale9Sprite::create("GJ_square01.png");
-        panel->setContentSize({350.f, 185.f});
-        panel->setPosition({winSize.width / 2.f, winSize.height / 2.f});
-        this->addChild(panel, 1);
+        this->setContentSize(winSize);
+        this->setID("fwc-fullscreen-analysis");
+        this->setZOrder(10000);
+        this->setTouchEnabled(true);
+        this->setKeypadEnabled(true);
 
         float cx = winSize.width / 2.f;
         float cy = winSize.height / 2.f;
 
-        m_titleLabel = CCLabelBMFont::create("Analiza klikniec makra...", "goldFont.fnt");
-        m_titleLabel->setScale(0.62f);
-        m_titleLabel->setPosition({cx, cy + 56.f});
+        auto outerFrame = CCScale9Sprite::create("GJ_square01.png");
+        outerFrame->setContentSize({winSize.width - 28.f, winSize.height - 28.f});
+        outerFrame->setPosition({cx, cy});
+        this->addChild(outerFrame, 1);
+
+        m_titleLabel = CCLabelBMFont::create("Analiza klatek makra...", "goldFont.fnt");
+        m_titleLabel->setScale(0.82f);
+        m_titleLabel->setPosition({cx, cy + 84.f});
         this->addChild(m_titleLabel, 2);
 
         m_percentLabel = CCLabelBMFont::create("0%", "bigFont.fnt");
-        m_percentLabel->setScale(0.68f);
-        m_percentLabel->setPosition({cx, cy + 20.f});
+        m_percentLabel->setScale(1.05f);
+        m_percentLabel->setPosition({cx, cy + 32.f});
         this->addChild(m_percentLabel, 2);
 
-        auto barBg = CCLayerColor::create({35, 35, 45, 255}, m_barMaxWidth + 4.f, 18.f);
-        barBg->setPosition({cx - (m_barMaxWidth + 4.f) / 2.f, cy - 14.f});
-        this->addChild(barBg, 2);
+        auto barBorder = CCScale9Sprite::create("GJ_square02.png");
+        barBorder->setContentSize({m_barMaxWidth + 14.f, 30.f});
+        barBorder->setPosition({cx, cy - 12.f});
+        this->addChild(barBorder, 2);
 
-        m_barFill = CCLayerColor::create({100, 235, 125, 255}, 0.f, 14.f);
-        m_barFill->setPosition({cx - m_barMaxWidth / 2.f, cy - 12.f});
-        this->addChild(m_barFill, 3);
+        auto barTrack = CCLayerColor::create({25, 28, 38, 255}, m_barMaxWidth, 18.f);
+        barTrack->setPosition({cx - m_barMaxWidth / 2.f, cy - 21.f});
+        this->addChild(barTrack, 3);
 
-        m_subLabel = CCLabelBMFont::create("Przygotowywanie symulacji...", "chatFont.fnt");
-        m_subLabel->setScale(0.62f);
-        m_subLabel->setPosition({cx, cy - 34.f});
+        m_barFill = CCLayerColor::create({100, 235, 125, 255}, 0.f, 18.f);
+        m_barFill->setPosition({cx - m_barMaxWidth / 2.f, cy - 21.f});
+        this->addChild(m_barFill, 4);
+
+        m_subLabel = CCLabelBMFont::create("Przygotowywanie symulacji poziomu...", "chatFont.fnt");
+        m_subLabel->setScale(0.76f);
+        m_subLabel->setPosition({cx, cy - 46.f});
         this->addChild(m_subLabel, 2);
 
-        m_menu = CCMenu::create();
-        m_menu->setPosition({0.f, 0.f});
-        this->addChild(m_menu, 4);
+        m_mainMenu = CCMenu::create();
+        m_mainMenu->setPosition({0.f, 0.f});
+        m_mainMenu->setHandlerPriority(-200);
+        this->addChild(m_mainMenu, 5);
 
-        auto cancelSpr = ButtonSprite::create("Anuluj", "goldFont.fnt", "GJ_button_06.png", 0.65f);
-        m_cancelBtn = CCMenuItemSpriteExtra::create(cancelSpr, this, menu_selector(AnalysisProgressOverlay::onCancel));
-        m_cancelBtn->setPosition({cx, cy - 64.f});
-        m_menu->addChild(m_cancelBtn);
+        // Przycisk wyjscia podczas trwania analizy
+        auto abortSpr = ButtonSprite::create("Wyjdz", "goldFont.fnt", "GJ_button_06.png", 0.80f);
+        m_abortBtn = CCMenuItemSpriteExtra::create(abortSpr, this, menu_selector(FullScreenAnalysisLayer::onAskAbort));
+        m_abortBtn->setPosition({cx, cy - 94.f});
+        m_mainMenu->addChild(m_abortBtn);
 
-        auto startSpr = ButtonSprite::create("Odpal poziom", "goldFont.fnt", "GJ_button_01.png", 0.68f);
-        m_startBtn = CCMenuItemSpriteExtra::create(startSpr, this, menu_selector(AnalysisProgressOverlay::onStartLevel));
-        m_startBtn->setPosition({cx - 72.f, cy - 64.f});
-        m_startBtn->setVisible(false);
-        m_menu->addChild(m_startBtn);
+        // Przyciski po zakonczeniu analizy: Powtorka i Wyjdz
+        auto replaySpr = ButtonSprite::create("Powtorka", "goldFont.fnt", "GJ_button_01.png", 0.82f);
+        m_replayBtn = CCMenuItemSpriteExtra::create(replaySpr, this, menu_selector(FullScreenAnalysisLayer::onReplayLevel));
+        m_replayBtn->setPosition({cx - 86.f, cy - 94.f});
+        m_replayBtn->setVisible(false);
+        m_mainMenu->addChild(m_replayBtn);
 
-        auto exitSpr = ButtonSprite::create("Wyjdz", "goldFont.fnt", "GJ_button_06.png", 0.68f);
-        m_exitBtn = CCMenuItemSpriteExtra::create(exitSpr, this, menu_selector(AnalysisProgressOverlay::onExitLevel));
-        m_exitBtn->setPosition({cx + 78.f, cy - 64.f});
+        auto exitSpr = ButtonSprite::create("Wyjdz", "goldFont.fnt", "GJ_button_06.png", 0.82f);
+        m_exitBtn = CCMenuItemSpriteExtra::create(exitSpr, this, menu_selector(FullScreenAnalysisLayer::onExitToLobby));
+        m_exitBtn->setPosition({cx + 86.f, cy - 94.f});
         m_exitBtn->setVisible(false);
-        m_menu->addChild(m_exitBtn);
+        m_mainMenu->addChild(m_exitBtn);
 
+        this->scheduleUpdate();
         return true;
     }
 
-    void updateProgress(size_t current, size_t total) {
+    void showOnCurrentScene() {
+        if (auto scene = CCDirector::sharedDirector()->getRunningScene()) {
+            if (auto existing = scene->getChildByID("fwc-fullscreen-analysis")) {
+                existing->removeFromParent();
+            }
+            scene->addChild(this, 10000);
+        }
+    }
+
+    void registerWithTouchDispatcher() override {
+        CCDirector::sharedDirector()->getTouchDispatcher()->addTargetedDelegate(this, -125, true);
+    }
+
+    bool ccTouchBegan(CCTouch*, CCEvent*) override {
+        return true;
+    }
+
+    void keyDown(enumKeyCodes key, double) override {
+        if (m_isConfirmOpen) {
+            if (key == KEY_Escape) {
+                onCancelAbort(nullptr);
+            }
+            return;
+        }
+        if (key == KEY_Escape && !m_isFinished) {
+            onAskAbort(nullptr);
+        }
+    }
+
+    void updateProgressUI(size_t current, size_t total) {
         if (total == 0) total = 1;
         float ratio = std::min(1.f, static_cast<float>(current) / static_cast<float>(total));
         int pct = static_cast<int>(std::round(ratio * 100.f));
 
         m_percentLabel->setString(fmt::format("{}%", pct).c_str());
-        m_barFill->setContentSize({m_barMaxWidth * ratio, 14.f});
-        m_subLabel->setString(fmt::format("Przeliczono {} z {} klikniec", current, total).c_str());
+        m_barFill->setContentSize({m_barMaxWidth * ratio, 18.f});
+        m_subLabel->setString(fmt::format("Przeanalizowano {} z {} klikniec", current, total).c_str());
     }
 
-    void showCompleted(size_t totalClicks) {
-        m_finished = true;
-        m_titleLabel->setString("Analiza zakonczona!");
-        m_percentLabel->setString("100%");
-        m_percentLabel->setColor({115, 245, 130});
-        m_barFill->setContentSize({m_barMaxWidth, 14.f});
-        m_subLabel->setString(
-            fmt::format("Zapisano {} klikniec dla tego poziomu!", totalClicks).c_str()
-        );
-
-        m_cancelBtn->setVisible(false);
-        m_startBtn->setVisible(true);
+    void finishUI(size_t totalClicks, bool hasValidClicks) {
+        m_isFinished = true;
+        m_abortBtn->setVisible(false);
         m_exitBtn->setVisible(true);
+
+        if (hasValidClicks && totalClicks > 0) {
+            m_titleLabel->setString("Analiza zakonczona!");
+            m_percentLabel->setString("100%");
+            m_percentLabel->setColor({115, 245, 130});
+            m_barFill->setContentSize({m_barMaxWidth, 18.f});
+            m_subLabel->setString(
+                fmt::format("Gotowe! Przeliczono {} klikniec. Wybierz co dalej:", totalClicks).c_str()
+            );
+            m_replayBtn->setVisible(true);
+            auto winSize = CCDirector::sharedDirector()->getWinSize();
+            m_replayBtn->setPosition({winSize.width / 2.f - 86.f, winSize.height / 2.f - 94.f});
+            m_exitBtn->setPosition({winSize.width / 2.f + 86.f, winSize.height / 2.f - 94.f});
+        } else {
+            m_titleLabel->setString("Brak klikniec do analizy");
+            m_percentLabel->setString("0%");
+            m_percentLabel->setColor({255, 110, 110});
+            m_subLabel->setString("Nie wykryto skokow na tym poziomie (sprawdz FPS lub plik makra).");
+            m_replayBtn->setVisible(false);
+            auto winSize = CCDirector::sharedDirector()->getWinSize();
+            m_exitBtn->setPosition({winSize.width / 2.f, winSize.height / 2.f - 94.f});
+        }
     }
 
-    bool isCancelled() const { return m_cancelled; }
-    bool isFinished() const { return m_finished; }
+    void unpausePlayLayerIfNeeded() {
+        if (auto scene = CCDirector::sharedDirector()->getRunningScene()) {
+            CCArrayExt<CCNode*> children = scene->getChildren();
+            std::vector<PauseLayer*> pauseLayers;
+            for (auto* child : children) {
+                if (auto plPause = typeinfo_cast<PauseLayer*>(child)) {
+                    pauseLayers.push_back(plPause);
+                }
+            }
+            for (auto* p : pauseLayers) {
+                p->onResume(nullptr);
+            }
+        }
+    }
 
-    void onCancel(CCObject*) {
-        m_cancelled = true;
+    void update(float) override {
+        if (m_aborted || m_isFinished || m_isConfirmOpen) return;
+
+        auto pl = PlayLayer::get();
+        if (!pl) {
+            m_aborted = true;
+            this->removeFromParent();
+            return;
+        }
+        auto fwcPL = typeinfo_cast<FWCPlayLayer*>(pl);
+        if (!fwcPL) return;
+
+        auto& settings = ModSettings::get();
+
+        // Krok 0: Pozwalamy wyrenderowac ekran startowy 0% na pierwszej klatce
+        if (m_initStage == 0) {
+            m_initStage = 1;
+            return;
+        }
+
+        // Krok 1: Zbieramy bazowe pozycje wszystkich klikniec z makra
+        if (m_initStage == 1) {
+            unpausePlayLayerIfNeeded();
+            fwcPL->setSimInternal(true);
+
+            m_pendingClickActionIndices.clear();
+            for (size_t i = 0; i < settings.loadedActions.size(); ++i) {
+                if (settings.loadedActions[i].down) {
+                    m_pendingClickActionIndices.push_back(i);
+                }
+            }
+
+            m_workingClicks = MacroAnalyzer::collectBaseClicks(pl, settings.loadedActions);
+            m_evalCursor = 0;
+            m_evalMaxTime = settings.loadedActions.empty() ? 0.0 : (settings.loadedActions.back().time + 0.6);
+
+            pl->resetLevel();
+            fwcPL->setSimInternal(false);
+
+            size_t total = std::min(m_workingClicks.size(), m_pendingClickActionIndices.size());
+            if (total == 0) {
+                finishUI(0, false);
+                return;
+            }
+
+            updateProgressUI(0, total);
+            m_initStage = 2;
+            return;
+        }
+
+        // Krok 2: Stopniowa symulacja okienek klatek z budzetem 14 ms na klatke
+        size_t total = std::min(m_workingClicks.size(), m_pendingClickActionIndices.size());
+        auto frameStart = std::chrono::steady_clock::now();
+
+        fwcPL->setSimInternal(true);
+        while (m_evalCursor < total) {
+            size_t k = m_evalCursor;
+            size_t actIdx = m_pendingClickActionIndices[k];
+            double nextClickTime = (k + 1 < total)
+                ? m_workingClicks[k + 1].time
+                : (settings.loadedActions[actIdx].time + 0.45);
+
+            m_workingClicks[k].window60Hz = MacroAnalyzer::evaluateSingleClickWindow(
+                pl,
+                settings.loadedActions,
+                actIdx,
+                nextClickTime,
+                m_evalMaxTime,
+                settings.macroFPS,
+                settings.cbfEnabled
+            );
+
+            m_evalCursor++;
+
+            auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - frameStart
+            ).count();
+            if (elapsedMs >= 14) break;
+        }
+
+        updateProgressUI(m_evalCursor, total);
+
+        if (m_evalCursor >= total) {
+            pl->resetLevel();
+            fwcPL->setSimInternal(false);
+
+            settings.analyzedClicks = m_workingClicks;
+            settings.hasAnalysis = !settings.analyzedClicks.empty();
+            LevelCacheManager::saveCompletedLevelAnalysis(pl);
+            fwcPL->refreshHudLayout();
+
+            finishUI(settings.analyzedClicks.size(), settings.hasAnalysis);
+        } else {
+            fwcPL->setSimInternal(false);
+        }
+    }
+
+    void onAskAbort(CCObject*) {
+        if (m_isConfirmOpen || m_isFinished) return;
+        m_isConfirmOpen = true;
+
+        auto winSize = CCDirector::sharedDirector()->getWinSize();
+        float cx = winSize.width / 2.f;
+        float cy = winSize.height / 2.f;
+
+        m_confirmBackdrop = CCLayerColor::create({0, 0, 0, 195});
+        m_confirmBackdrop->setContentSize(winSize);
+        m_confirmBackdrop->setZOrder(20);
+        this->addChild(m_confirmBackdrop);
+
+        auto box = CCScale9Sprite::create("GJ_square02.png");
+        box->setContentSize({360.f, 175.f});
+        box->setPosition({cx, cy});
+        m_confirmBackdrop->addChild(box, 1);
+
+        auto warnTitle = CCLabelBMFont::create("Przerwac analize?", "goldFont.fnt");
+        warnTitle->setScale(0.68f);
+        warnTitle->setPosition({cx, cy + 54.f});
+        m_confirmBackdrop->addChild(warnTitle, 2);
+
+        auto warnText1 = CCLabelBMFont::create("Czy na pewno chcesz wyjsc?", "bigFont.fnt");
+        warnText1->setScale(0.38f);
+        warnText1->setPosition({cx, cy + 18.f});
+        m_confirmBackdrop->addChild(warnText1, 2);
+
+        auto warnText2 = CCLabelBMFont::create("Stracisz caly dotychczasowy progres!", "chatFont.fnt");
+        warnText2->setScale(0.68f);
+        warnText2->setColor({255, 115, 115});
+        warnText2->setPosition({cx, cy - 6.f});
+        m_confirmBackdrop->addChild(warnText2, 2);
+
+        m_confirmMenu = CCMenu::create();
+        m_confirmMenu->setPosition({0.f, 0.f});
+        m_confirmMenu->setHandlerPriority(-300);
+        m_confirmBackdrop->addChild(m_confirmMenu, 3);
+
+        auto yesSpr = ButtonSprite::create("Tak, wyjdz", "goldFont.fnt", "GJ_button_06.png", 0.65f);
+        auto yesBtn = CCMenuItemSpriteExtra::create(yesSpr, this, menu_selector(FullScreenAnalysisLayer::onConfirmAbort));
+        yesBtn->setPosition({cx - 78.f, cy - 50.f});
+        m_confirmMenu->addChild(yesBtn);
+
+        auto noSpr = ButtonSprite::create("Nie, wroc", "goldFont.fnt", "GJ_button_01.png", 0.65f);
+        auto noBtn = CCMenuItemSpriteExtra::create(noSpr, this, menu_selector(FullScreenAnalysisLayer::onCancelAbort));
+        noBtn->setPosition({cx + 78.f, cy - 50.f});
+        m_confirmMenu->addChild(noBtn);
+    }
+
+    void onCancelAbort(CCObject*) {
+        if (m_confirmBackdrop) {
+            m_confirmBackdrop->removeFromParent();
+            m_confirmBackdrop = nullptr;
+            m_confirmMenu = nullptr;
+        }
+        m_isConfirmOpen = false;
+    }
+
+    void onConfirmAbort(CCObject*) {
+        m_aborted = true;
+        m_isConfirmOpen = false;
+        this->unscheduleUpdate();
+
+        auto pl = PlayLayer::get();
+        if (pl) {
+            if (auto fwcPL = typeinfo_cast<FWCPlayLayer*>(pl)) {
+                fwcPL->setSimInternal(false);
+            }
+            unpausePlayLayerIfNeeded();
+        }
+
         this->removeFromParent();
+
+        if (pl) {
+            pl->onQuit();
+        }
     }
 
-    void onStartLevel(CCObject*) {
+    void onReplayLevel(CCObject*) {
+        this->unscheduleUpdate();
         ModSettings::get().autoPlayMacro = true;
+        ModSettings::get().save();
+
+        auto pl = PlayLayer::get();
+        if (pl) {
+            if (auto fwcPL = typeinfo_cast<FWCPlayLayer*>(pl)) {
+                fwcPL->setSimInternal(false);
+                fwcPL->refreshHudLayout();
+            }
+            unpausePlayLayerIfNeeded();
+        }
+
         this->removeFromParent();
-        if (auto pl = PlayLayer::get()) {
+
+        if (pl) {
             pl->resetLevel();
         }
     }
 
-    void onExitLevel(CCObject*) {
+    void onExitToLobby(CCObject*) {
+        this->unscheduleUpdate();
+
+        auto pl = PlayLayer::get();
+        if (pl) {
+            if (auto fwcPL = typeinfo_cast<FWCPlayLayer*>(pl)) {
+                fwcPL->setSimInternal(false);
+            }
+            unpausePlayLayerIfNeeded();
+        }
+
         this->removeFromParent();
-        if (auto pl = PlayLayer::get()) {
+
+        if (pl) {
             pl->onQuit();
         }
     }
 };
 
 // ============================================================================
-// 7. OKNO KONFIGURACJI GUI (OTWIERANE POD KLAWISZEM INS)
+// 8. OKNO KONFIGURACJI GUI (OTWIERANE POD KLAWISZEM INS)
 // ============================================================================
 
 class ModPopup : public Popup {
@@ -1483,7 +1977,6 @@ protected:
         auto winSize = m_mainLayer->getContentSize();
         float cx = winSize.width / 2.f;
 
-        // 1. Wybór pliku makra z Mega Hacka
         m_macroLabel = CCLabelBMFont::create("Makro: brak", "goldFont.fnt");
         m_macroLabel->setScale(0.43f);
         m_macroLabel->setPosition({cx - 60.f, winSize.height - 48.f});
@@ -1494,7 +1987,6 @@ protected:
         pickBtn->setPosition({cx + 125.f, winSize.height - 48.f});
         m_buttonMenu->addChild(pickBtn);
 
-        // 2. FPS makra + presety: 60, 144, 240, 360, 720
         auto fpsTitle = CCLabelBMFont::create("FPS:", "bigFont.fnt");
         fpsTitle->setScale(0.40f);
         fpsTitle->setAnchorPoint({0.f, 0.5f});
@@ -1516,7 +2008,6 @@ protected:
             m_buttonMenu->addChild(pBtn);
         }
 
-        // 3. Przełącznik CBF
         m_cbfToggle = CCMenuItemToggler::createWithStandardSprites(
             this, menu_selector(ModPopup::onToggleCBF), 0.68f
         );
@@ -1530,7 +2021,6 @@ protected:
         cbfLbl->setPosition({58.f, winSize.height - 116.f});
         m_mainLayer->addChild(cbfLbl);
 
-        // 4. Auto-Play makra
         m_autoPlayToggle = CCMenuItemToggler::createWithStandardSprites(
             this, menu_selector(ModPopup::onToggleAutoPlay), 0.68f
         );
@@ -1544,7 +2034,6 @@ protected:
         autoLbl->setPosition({58.f, winSize.height - 143.f});
         m_mainLayer->addChild(autoLbl);
 
-        // 5. Okręgi w świecie poziomu
         m_ringsToggle = CCMenuItemToggler::createWithStandardSprites(
             this, menu_selector(ModPopup::onToggleRings), 0.68f
         );
@@ -1558,7 +2047,6 @@ protected:
         ringsLbl->setPosition({58.f, winSize.height - 170.f});
         m_mainLayer->addChild(ringsLbl);
 
-        // 6. Dźwięki kliknięć (styl nan_gd)
         m_soundToggle = CCMenuItemToggler::createWithStandardSprites(
             this, menu_selector(ModPopup::onToggleSounds), 0.68f
         );
@@ -1572,13 +2060,11 @@ protected:
         soundLbl->setPosition({58.f, winSize.height - 197.f});
         m_mainLayer->addChild(soundLbl);
 
-        // 7. Informacja o zapisanej analizie dla obecnego poziomu
         m_cacheInfoLabel = CCLabelBMFont::create("", "goldFont.fnt");
         m_cacheInfoLabel->setScale(0.40f);
         m_cacheInfoLabel->setPosition({cx, 84.f});
         m_mainLayer->addChild(m_cacheInfoLabel);
 
-        // 8. Klawisz otwierania GUI
         m_keybindLabel = CCLabelBMFont::create("Klawisz GUI: INSERT", "bigFont.fnt");
         m_keybindLabel->setScale(0.36f);
         m_keybindLabel->setAnchorPoint({0.f, 0.5f});
@@ -1590,7 +2076,6 @@ protected:
         keyBtn->setPosition({330.f, 62.f});
         m_buttonMenu->addChild(keyBtn);
 
-        // 9. Przyciski na dole: Analizuj na poziomie + Użyj zapisanej
         size_t savedClicksCount = 0;
         bool hasCache = LevelCacheManager::hasSavedForLevel(PlayLayer::get(), &savedClicksCount);
 
@@ -1737,8 +2222,8 @@ protected:
         settings.save();
 
         if (auto pl = PlayLayer::get()) {
-            if (auto hud = typeinfo_cast<CounterHUD*>(pl->getChildByID("frame-window-hud"))) {
-                hud->rebuildLayout(settings.cbfEnabled);
+            if (auto fwcPL = typeinfo_cast<FWCPlayLayer*>(pl)) {
+                fwcPL->refreshHudLayout();
             }
         }
     }
@@ -1790,8 +2275,8 @@ protected:
         if (!pl) return;
 
         if (LevelCacheManager::restoreSavedForLevel(pl)) {
-            if (auto hud = typeinfo_cast<CounterHUD*>(pl->getChildByID("frame-window-hud"))) {
-                hud->rebuildLayout(ModSettings::get().cbfEnabled);
+            if (auto fwcPL = typeinfo_cast<FWCPlayLayer*>(pl)) {
+                fwcPL->refreshHudLayout();
             }
             pl->resetLevel();
             Notification::create("Wczytano zapisana analize poziomu!", NotificationIcon::Success)->show();
@@ -1823,331 +2308,24 @@ protected:
             return;
         }
         settings.detectedFormat = fmtName;
-        settings.requestLiveAnalysis = true;
+
+        // Natychmiast wyswietlamy pelnoekranowy ekran analizy na scenie
+        auto fullScreen = FullScreenAnalysisLayer::create();
+        fullScreen->showOnCurrentScene();
 
         this->onClose(nullptr);
     }
 };
 
 // ============================================================================
-// 8. RYSOWANIE OKRĘGÓW, DŹWIĘKI NAN_GD I HOOKI PLAYLAYER
+// 9. SKRÓT KLAWISZOWY OTWIERAJĄCY GUI (INS)
 // ============================================================================
-
-static void playNanGDClickSound(double window60Hz, bool cbfEnabled) {
-    if (!ModSettings::get().playClickSounds) return;
-
-    auto engine = FMODAudioEngine::sharedEngine();
-    if (!engine) return;
-
-    double val = cbfEnabled ? window60Hz : std::round(window60Hz);
-
-    if (val <= 1.0001) {
-        engine->playEffect("crystal01.ogg", 1.15f, 1.0f, 1.0f);
-    } else if (val <= 2.0001) {
-        engine->playEffect("gold01.ogg", 1.05f, 1.0f, 0.90f);
-    } else if (val <= 4.0001) {
-        engine->playEffect("counter003.ogg", 1.30f, 1.0f, 0.70f);
-    } else {
-        engine->playEffect("counter003.ogg", 1.00f, 1.0f, 0.40f);
-    }
-}
-
-static void spawnClickIndicator(CCNode* parentLayer, CCPoint pos, double window60Hz, bool cbfEnabled) {
-    if (!parentLayer) return;
-
-    ccColor3B color = ModSettings::getColorForWindow(window60Hz, cbfEnabled);
-    auto container = CCNode::create();
-    container->setPosition(pos);
-    container->setZOrder(500);
-
-    auto drawNode = CCDrawNode::create();
-    constexpr int segments = 48;
-    constexpr float radius = 15.5f;
-    constexpr float pi = 3.14159265358979323846f;
-
-    ccColor4F blackBorder = {0.f, 0.f, 0.f, 1.f};
-    ccColor4F innerColor = {color.r / 255.f, color.g / 255.f, color.b / 255.f, 1.f};
-
-    for (int i = 0; i < segments; ++i) {
-        float a1 = (2.f * pi * i) / segments;
-        float a2 = (2.f * pi * (i + 1)) / segments;
-        CCPoint p1 = {std::cos(a1) * radius, std::sin(a1) * radius};
-        CCPoint p2 = {std::cos(a2) * radius, std::sin(a2) * radius};
-
-        drawNode->drawSegment(p1, p2, 3.6f, blackBorder);
-        drawNode->drawSegment(p1, p2, 2.1f, innerColor);
-    }
-    container->addChild(drawNode, 1);
-
-    std::string text = cbfEnabled
-        ? fmt::format("{:.2f}", window60Hz)
-        : fmt::format("{}", static_cast<int>(std::round(window60Hz)));
-
-    auto label = CCLabelBMFont::create(text.c_str(), "bigFont.fnt");
-    label->setAnchorPoint({1.f, 0.5f});
-    label->setPosition({-22.f, 0.f});
-    label->setScale(0.45f);
-    label->setColor(color);
-    container->addChild(label, 2);
-
-    container->setScale(0.75f);
-    container->runAction(CCSequence::create(
-        CCEaseBackOut::create(CCScaleTo::create(0.14f, 1.0f)),
-        CCDelayTime::create(2.0f),
-        CCCallFunc::create(container, callfunc_selector(CCNode::removeFromParent)),
-        nullptr
-    ));
-
-    parentLayer->addChild(container);
-}
-
-class $modify(FWCPlayLayer, PlayLayer) {
-    struct Fields {
-        CounterHUD* m_hud = nullptr;
-        CCNode* m_worldOverlay = nullptr;
-        AnalysisProgressOverlay* m_progressOverlay = nullptr;
-
-        double m_stepAccumulator = 0.0;
-        uint64_t m_simTick = 0;
-        size_t m_macroCursor = 0;
-        size_t m_clickCursor = 0;
-
-        bool m_isAnalyzing = false;
-        bool m_simInternalCall = false;
-        std::vector<size_t> m_pendingClickActionIndices;
-        std::vector<AnalyzedClick> m_workingClicks;
-        size_t m_evalCursor = 0;
-        double m_evalMaxTime = 0.0;
-    };
-
-    bool init(GJGameLevel* level, bool dontCreateObjects) {
-        if (!PlayLayer::init(level, dontCreateObjects)) return false;
-
-        ModSettings::get().loadFromSaved();
-
-        auto hud = CounterHUD::create();
-        hud->setID("frame-window-hud");
-        this->addChild(hud);
-        m_fields->m_hud = hud;
-
-        auto overlay = CCNode::create();
-        overlay->setID("frame-window-world-overlay");
-        overlay->setZOrder(999);
-        if (m_objectLayer) {
-            m_objectLayer->addChild(overlay);
-        }
-        m_fields->m_worldOverlay = overlay;
-
-        if (LevelCacheManager::restoreSavedForLevel(this)) {
-            hud->rebuildLayout(ModSettings::get().cbfEnabled);
-        } else {
-            ModSettings::get().hasAnalysis = false;
-            ModSettings::get().analyzedClicks.clear();
-        }
-
-        return true;
-    }
-
-    void resetLevel() {
-        PlayLayer::resetLevel();
-
-        if (m_fields->m_simInternalCall) return;
-
-        m_fields->m_stepAccumulator = 0.0;
-        m_fields->m_simTick = 0;
-        m_fields->m_macroCursor = 0;
-        m_fields->m_clickCursor = 0;
-
-        if (m_player1) m_player1->releaseButton(PlayerButton::Jump);
-        if (m_player2) m_player2->releaseButton(PlayerButton::Jump);
-
-        for (auto& click : ModSettings::get().analyzedClicks) {
-            click.triggered = false;
-        }
-
-        if (m_fields->m_hud) {
-            m_fields->m_hud->resetCounts();
-        }
-        if (m_fields->m_worldOverlay) {
-            m_fields->m_worldOverlay->removeAllChildren();
-        }
-    }
-
-    void update(float dt) {
-        if (m_fields->m_simInternalCall) {
-            PlayLayer::update(dt);
-            return;
-        }
-
-        auto& settings = ModSettings::get();
-
-        // 1. Inicjalizacja analizy na poziomie po kliknieciu przycisku w GUI
-        if (settings.requestLiveAnalysis && !m_fields->m_isAnalyzing && m_player1) {
-            settings.requestLiveAnalysis = false;
-            m_fields->m_isAnalyzing = true;
-            m_fields->m_simInternalCall = true;
-
-            m_fields->m_pendingClickActionIndices.clear();
-            for (size_t i = 0; i < settings.loadedActions.size(); ++i) {
-                if (settings.loadedActions[i].down) {
-                    m_fields->m_pendingClickActionIndices.push_back(i);
-                }
-            }
-
-            m_fields->m_workingClicks = MacroAnalyzer::collectBaseClicks(this, settings.loadedActions);
-            m_fields->m_evalCursor = 0;
-            m_fields->m_evalMaxTime = settings.loadedActions.empty() ? 0.0 : (settings.loadedActions.back().time + 0.6);
-
-            this->resetLevel();
-            m_fields->m_simInternalCall = false;
-
-            auto prog = AnalysisProgressOverlay::create();
-            prog->setID("fwc-progress-overlay");
-            prog->updateProgress(0, m_fields->m_workingClicks.size());
-            this->addChild(prog, 999);
-            m_fields->m_progressOverlay = prog;
-            return;
-        }
-
-        // 2. Stopniowa analiza klikniec z aktualizacja paska % na zywo
-        if (m_fields->m_isAnalyzing) {
-            auto prog = m_fields->m_progressOverlay;
-            if (!prog || prog->isCancelled()) {
-                m_fields->m_isAnalyzing = false;
-                m_fields->m_progressOverlay = nullptr;
-                this->resetLevel();
-                return;
-            }
-
-            size_t total = std::min(m_fields->m_workingClicks.size(), m_fields->m_pendingClickActionIndices.size());
-            if (m_fields->m_evalCursor < total) {
-                m_fields->m_simInternalCall = true;
-
-                size_t k = m_fields->m_evalCursor;
-                size_t actIdx = m_fields->m_pendingClickActionIndices[k];
-                double nextClickTime = (k + 1 < total)
-                    ? m_fields->m_workingClicks[k + 1].time
-                    : (settings.loadedActions[actIdx].time + 0.45);
-
-                m_fields->m_workingClicks[k].window60Hz = MacroAnalyzer::evaluateSingleClickWindow(
-                    this,
-                    settings.loadedActions,
-                    actIdx,
-                    nextClickTime,
-                    m_fields->m_evalMaxTime,
-                    settings.macroFPS,
-                    settings.cbfEnabled
-                );
-
-                m_fields->m_evalCursor++;
-                prog->updateProgress(m_fields->m_evalCursor, total);
-
-                if (m_fields->m_evalCursor >= total) {
-                    this->resetLevel();
-                    m_fields->m_simInternalCall = false;
-                    m_fields->m_isAnalyzing = false;
-
-                    settings.analyzedClicks = m_fields->m_workingClicks;
-                    settings.hasAnalysis = !settings.analyzedClicks.empty();
-
-                    LevelCacheManager::saveCompletedLevelAnalysis(this);
-
-                    if (m_fields->m_hud) {
-                        m_fields->m_hud->rebuildLayout(settings.cbfEnabled);
-                    }
-
-                    prog->showCompleted(settings.analyzedClicks.size());
-                } else {
-                    m_fields->m_simInternalCall = false;
-                }
-            } else {
-                m_fields->m_isAnalyzing = false;
-                prog->showCompleted(0);
-            }
-            return;
-        }
-
-        // 3. Gdy okno z wynikami analizy wisi na ekranie, zatrzymujemy gracza na starcie
-        if (auto prog = typeinfo_cast<AnalysisProgressOverlay*>(this->getChildByID("fwc-progress-overlay"))) {
-            return;
-        }
-
-        bool dead = (m_player1 && m_player1->m_isDead) || (m_player2 && m_player2->m_isDead);
-        if (dead || m_hasCompletedLevel) {
-            PlayLayer::update(dt);
-            return;
-        }
-
-        // 4. Odtwarzanie makra w dokladnych krokach 240 TPS
-        constexpr double physStep = 1.0 / 240.0;
-        m_fields->m_stepAccumulator += static_cast<double>(dt);
-
-        if (m_fields->m_stepAccumulator > 0.1) {
-            m_fields->m_stepAccumulator = 0.1;
-        }
-
-        while (m_fields->m_stepAccumulator >= physStep - 1e-8) {
-            double simTime = static_cast<double>(m_fields->m_simTick) * physStep;
-
-            if (settings.autoPlayMacro && !settings.loadedActions.empty()) {
-                while (m_fields->m_macroCursor < settings.loadedActions.size() &&
-                       settings.loadedActions[m_fields->m_macroCursor].time <= simTime + 1e-7) {
-                    const auto& act = settings.loadedActions[m_fields->m_macroCursor];
-                    PlayerObject* p = act.player2 ? m_player2 : m_player1;
-                    if (p) {
-                        if (act.down) p->pushButton(PlayerButton::Jump);
-                        else p->releaseButton(PlayerButton::Jump);
-                    }
-                    m_fields->m_macroCursor++;
-                }
-            }
-
-            if (settings.hasAnalysis && !settings.analyzedClicks.empty()) {
-                while (m_fields->m_clickCursor < settings.analyzedClicks.size() &&
-                       settings.analyzedClicks[m_fields->m_clickCursor].time <= simTime + 1e-7) {
-                    auto& click = settings.analyzedClicks[m_fields->m_clickCursor];
-                    if (!click.triggered && click.valid) {
-                        click.triggered = true;
-
-                        if (m_fields->m_hud) {
-                            m_fields->m_hud->registerClick(click.window60Hz);
-                        }
-
-                        playNanGDClickSound(click.window60Hz, settings.cbfEnabled);
-
-                        if (settings.showWorldRings && m_fields->m_worldOverlay) {
-                            CCPoint renderPos = m_player1 ? m_player1->getPosition() : click.worldPos;
-                            spawnClickIndicator(
-                                m_fields->m_worldOverlay,
-                                renderPos,
-                                click.window60Hz,
-                                settings.cbfEnabled
-                            );
-                        }
-                    }
-                    m_fields->m_clickCursor++;
-                }
-            }
-
-            m_fields->m_simInternalCall = true;
-            PlayLayer::update(static_cast<float>(physStep));
-            m_fields->m_simInternalCall = false;
-
-            m_fields->m_stepAccumulator -= physStep;
-            m_fields->m_simTick++;
-
-            if ((m_player1 && m_player1->m_isDead) || (m_player2 && m_player2->m_isDead) || m_hasCompletedLevel) {
-                break;
-            }
-        }
-    }
-};
 
 class $modify(FWCKeyboardDispatcher, CCKeyboardDispatcher) {
     bool dispatchKeyboardMSG(enumKeyCodes key, bool isKeyDown, bool isKeyRepeat, double timestamp) {
         if (isKeyDown && !isKeyRepeat && key == ModSettings::get().toggleKey) {
             auto scene = CCDirector::sharedDirector()->getRunningScene();
-            if (scene && !scene->getChildByID("fwc-settings-popup")) {
+            if (scene && !scene->getChildByID("fwc-settings-popup") && !scene->getChildByID("fwc-fullscreen-analysis")) {
                 auto popup = ModPopup::create();
                 popup->setID("fwc-settings-popup");
                 popup->show();
