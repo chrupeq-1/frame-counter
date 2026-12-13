@@ -290,7 +290,7 @@ public:
 };
 
 // ============================================================================
-// 3. DEKODERY MAKR: GDR2 (MEGA HACK), GDR1 (MSGPACK), MHR, JSON, TXT
+// 3. DEKODERY MAKR MEGA HACK: GDR2, GDR1 (MSGPACK), MHR, MHR.JSON
 // ============================================================================
 
 class BinaryGDR2Reader {
@@ -349,20 +349,27 @@ private:
         return true;
     }
 
-    bool tryDecodeSingleStream(
+    // Sprawdza wariant kodowania pakietu wejścia GDR2 i ocenia zgodność z czasem trwania nagrania
+    bool testStreamLayout(
         size_t startPos,
         uint64_t count,
-        size_t extraPayloadBytes,
-        bool platformer,
+        int bitMode,
+        size_t extraBytes,
         double fps,
-        std::vector<MacroAction>& outActions
+        float headerDuration,
+        std::vector<MacroAction>& outActions,
+        double& outScore
     ) {
-        if (count == 0 || count > 2000000) return false;
+        if (count < 2 || count > 2000000) return false;
+
         size_t pos = startPos;
         std::vector<MacroAction> candidate;
         candidate.reserve(static_cast<size_t>(count));
 
         uint64_t currentFrame = 0;
+        int downCount = 0;
+        int upCount = 0;
+
         for (uint64_t i = 0; i < count; ++i) {
             uint64_t packed = 0;
             int shift = 0;
@@ -375,27 +382,50 @@ private:
                 if (shift > 63) return false;
             }
 
-            if (pos + extraPayloadBytes > m_buf.size()) return false;
-            pos += extraPayloadBytes;
+            if (pos + extraBytes > m_buf.size()) return false;
+            pos += extraBytes;
 
-            // Format GDR2: bit 0 = down, bit 1 = player2, pozostałe bity = button + delta
-            bool down = (packed & 1) != 0;
-            bool isP2 = ((packed >> 1) & 1) != 0;
+            bool down = false;
+            bool isP2 = false;
             uint64_t btn = 1;
             uint64_t delta = 0;
 
-            if (platformer) {
-                btn = (packed >> 2) & 3;
-                delta = packed >> 4;
-            } else {
-                btn = 1;
-                delta = packed >> 2;
+            switch (bitMode) {
+                case 0: // GDR2 klasyczny: bit 0 = down, bit 1 = p2, reszta = delta
+                    down = (packed & 1) != 0;
+                    isP2 = ((packed >> 1) & 1) != 0;
+                    btn = 1;
+                    delta = packed >> 2;
+                    break;
+                case 1: // GDR2 platformer/4-bit: bit 0 = down, bit 1 = p2, bity 2..3 = btn, reszta = delta
+                    down = (packed & 1) != 0;
+                    isP2 = ((packed >> 1) & 1) != 0;
+                    btn = (packed >> 2) & 3;
+                    delta = packed >> 4;
+                    break;
+                case 2: // GDR2 alternatywny: bit 0 = down, bity 1..2 = btn, bit 3 = p2, reszta = delta
+                    down = (packed & 1) != 0;
+                    btn = (packed >> 1) & 3;
+                    isP2 = ((packed >> 3) & 1) != 0;
+                    delta = packed >> 4;
+                    break;
+                case 3: // GDR2 1-bit: bit 0 = down, reszta = delta
+                    down = (packed & 1) != 0;
+                    isP2 = false;
+                    btn = 1;
+                    delta = packed >> 1;
+                    break;
+                default:
+                    return false;
             }
 
             if (delta > 50000000ULL) return false;
             currentFrame += delta;
 
             if (btn == 1) {
+                if (down) downCount++;
+                else upCount++;
+
                 MacroAction act;
                 act.frame = static_cast<int>(currentFrame);
                 act.time = static_cast<double>(currentFrame) / fps;
@@ -405,76 +435,24 @@ private:
             }
         }
 
-        // Dokładna weryfikacja: strumień wejść musi zakończyć się idealnie na końcu pliku
-        if (pos != m_buf.size()) return false;
-        if (candidate.empty()) return false;
+        if (downCount == 0 || candidate.size() < 2) return false;
+        // Liczba naciśnięć i puszczeń przycisku musi się zgadzać (różnica co najwyżej 2)
+        if (std::abs(downCount - upCount) > 2) return false;
+
+        double lastTime = candidate.back().time;
+        if (headerDuration > 0.15f) {
+            if (lastTime > static_cast<double>(headerDuration) + 2.5) return false;
+            if (lastTime < static_cast<double>(headerDuration) * 0.20) return false;
+        }
+
+        double score = 100.0;
+        if (pos == m_buf.size()) score += 50.0;
+        if (headerDuration > 0.15f) {
+            score -= std::abs(lastTime - static_cast<double>(headerDuration));
+        }
 
         outActions = std::move(candidate);
-        return true;
-    }
-
-    bool tryDecodeSplitStreams(
-        size_t startPos,
-        uint64_t p1Count,
-        uint64_t p2Count,
-        size_t extraPayloadBytes,
-        bool platformer,
-        double fps,
-        std::vector<MacroAction>& outActions
-    ) {
-        if (p1Count + p2Count == 0 || p1Count + p2Count > 2000000) return false;
-        size_t pos = startPos;
-        std::vector<MacroAction> candidate;
-        candidate.reserve(static_cast<size_t>(p1Count + p2Count));
-
-        auto readOne = [&](uint64_t count, bool isP2) -> bool {
-            uint64_t currentFrame = 0;
-            for (uint64_t i = 0; i < count; ++i) {
-                uint64_t packed = 0;
-                int shift = 0;
-                while (true) {
-                    if (pos >= m_buf.size()) return false;
-                    uint8_t b = m_buf[pos++];
-                    packed |= static_cast<uint64_t>(b & 0x7F) << shift;
-                    if ((b & 0x80) == 0) break;
-                    shift += 7;
-                    if (shift > 63) return false;
-                }
-
-                if (pos + extraPayloadBytes > m_buf.size()) return false;
-                pos += extraPayloadBytes;
-
-                bool down = (packed & 1) != 0;
-                uint64_t btn = 1;
-                uint64_t delta = 0;
-                if (platformer) {
-                    btn = (packed >> 1) & 3;
-                    delta = packed >> 3;
-                } else {
-                    btn = 1;
-                    delta = packed >> 1;
-                }
-
-                if (delta > 50000000ULL) return false;
-                currentFrame += delta;
-
-                if (btn == 1) {
-                    MacroAction act;
-                    act.frame = static_cast<int>(currentFrame);
-                    act.time = static_cast<double>(currentFrame) / fps;
-                    act.down = down;
-                    act.player2 = isP2;
-                    candidate.push_back(act);
-                }
-            }
-            return true;
-        };
-
-        if (!readOne(p1Count, false)) return false;
-        if (!readOne(p2Count, true)) return false;
-        if (pos != m_buf.size() || candidate.empty()) return false;
-
-        outActions = std::move(candidate);
+        outScore = score;
         return true;
     }
 
@@ -528,15 +506,13 @@ public:
         }
 
         size_t afterMetaPos = m_pos;
-        const size_t payloadCandidates[] = {
-            0, 17, 16, 18, 20, 21, 24, 25, 28, 32, 33, 36, 40, 41, 48
-        };
+        std::vector<size_t> candidateOffsets;
 
-        // Wariant 1: GDR2 z sekcją extensions + deaths + wspólna tablica inputs
+        // Wariant A: po levelName występuje najpierw licznik rozszerzeń (extensions), potem deaths, potem inputs
         {
             m_pos = afterMetaPos;
             uint64_t extCount = 0;
-            bool ok = readVarint(extCount) && extCount <= 1000;
+            bool ok = readVarint(extCount) && extCount <= 256;
             for (uint64_t i = 0; ok && i < extCount; ++i) {
                 std::string extTag;
                 uint64_t extLen = 0;
@@ -546,37 +522,17 @@ public:
                 }
                 m_pos += static_cast<size_t>(extLen);
             }
-
             uint64_t deathCount = 0;
             if (ok && readVarint(deathCount) && deathCount <= 1000000) {
                 for (uint64_t i = 0; ok && i < deathCount; ++i) {
                     uint64_t dDelta = 0;
                     if (!readVarint(dDelta)) ok = false;
                 }
-
-                uint64_t inputCount = 0;
-                if (ok && readVarint(inputCount)) {
-                    size_t streamStart = m_pos;
-                    for (size_t pay : payloadCandidates) {
-                        if (tryDecodeSingleStream(streamStart, inputCount, pay, platformer != 0, fpsInOut, outActions)) {
-                            return true;
-                        }
-                    }
-
-                    uint64_t p2Count = 0;
-                    if (readVarint(p2Count)) {
-                        size_t splitStart = m_pos;
-                        for (size_t pay : payloadCandidates) {
-                            if (tryDecodeSplitStreams(splitStart, inputCount, p2Count, pay, platformer != 0, fpsInOut, outActions)) {
-                                return true;
-                            }
-                        }
-                    }
-                }
+                if (ok) candidateOffsets.push_back(m_pos);
             }
         }
 
-        // Wariant 2: GDR2 bez sekcji extensions (bezpośrednio deaths + inputs)
+        // Wariant B: bezpośrednio po levelName występuje deaths, potem inputs (rozszerzenia są na końcu pliku)
         {
             m_pos = afterMetaPos;
             uint64_t deathCount = 0;
@@ -585,19 +541,53 @@ public:
                 uint64_t dDelta = 0;
                 if (!readVarint(dDelta)) ok = false;
             }
+            if (ok) candidateOffsets.push_back(m_pos);
+        }
 
+        // Wariant C: bezpośrednio po levelName występuje tablica inputs
+        candidateOffsets.push_back(afterMetaPos);
+
+        const size_t extraBytesCandidates[] = {
+            0, 17, 16, 18, 20, 21, 24, 25, 28, 32, 33, 36, 40, 41, 48
+        };
+
+        bool foundBest = false;
+        double bestScore = -1e9;
+        std::vector<MacroAction> bestActions;
+
+        for (size_t off : candidateOffsets) {
+            m_pos = off;
             uint64_t inputCount = 0;
-            if (ok && readVarint(inputCount)) {
-                size_t streamStart = m_pos;
-                for (size_t pay : payloadCandidates) {
-                    if (tryDecodeSingleStream(streamStart, inputCount, pay, platformer != 0, fpsInOut, outActions)) {
-                        return true;
+            if (!readVarint(inputCount)) continue;
+            size_t streamStart = m_pos;
+
+            for (size_t extra : extraBytesCandidates) {
+                for (int bitMode = 0; bitMode <= 3; ++bitMode) {
+                    std::vector<MacroAction> actions;
+                    double score = 0.0;
+                    if (testStreamLayout(streamStart, inputCount, bitMode, extra, fpsInOut, duration, actions, score)) {
+                        if (score > bestScore) {
+                            bestScore = score;
+                            bestActions = std::move(actions);
+                            foundBest = true;
+                        }
                     }
                 }
             }
         }
 
-        outError = fmt::format("GDR2 (v{}, tag '{}'): nieznany uklad danych.", version, inputTag);
+        if (foundBest && !bestActions.empty()) {
+            outActions = std::move(bestActions);
+            return true;
+        }
+
+        // Diagnostyczny podgląd pierwszych bajtów danych w razie nietypowego rozszerzenia
+        std::string hexPreview;
+        size_t previewLen = std::min<size_t>(16, m_buf.size() - afterMetaPos);
+        for (size_t i = 0; i < previewLen; ++i) {
+            hexPreview += fmt::format("{:02X}", m_buf[afterMetaPos + i]);
+        }
+        outError = fmt::format("GDR2 (v{}, dur={:.1f}s): {}", version, duration, hexPreview);
         return false;
     }
 };
@@ -850,7 +840,7 @@ public:
             return false;
         }
 
-        // 1. Format binarny GDR2 (Mega Hack v8/v9 / Eclipse - naglowek "GDR")
+        // 1. Format binarny GDR2 (Mega Hack v8/v9 - naglowek "GDR")
         if (bytes.size() >= 4 && bytes[0] == 'G' && bytes[1] == 'D' && bytes[2] == 'R') {
             BinaryGDR2Reader gdr2(bytes);
             if (gdr2.parse(fpsInOut, outActions, outError)) {
@@ -864,7 +854,7 @@ public:
             return false;
         }
 
-        // 2. Format binarny GDR1 (MessagePack)
+        // 2. Format binarny GDR1 (MessagePack z Mega Hacka)
         if ((bytes[0] & 0xf0) == 0x80 || bytes[0] == 0xde || bytes[0] == 0xdf) {
             MsgPackGDR1Reader gdr1(bytes);
             if (gdr1.parse(fpsInOut, outActions)) {
@@ -910,7 +900,7 @@ public:
             }
         }
 
-        // 4. Formaty JSON (.mhr.json, .gdr.json, yBot, xdBot, TASBot, Silicate)
+        // 4. Formaty JSON Mega Hacka (.mhr.json, .gdr.json)
         std::string content(bytes.begin(), bytes.end());
         size_t firstChar = content.find_first_not_of(" \t\r\n");
         if (firstChar == std::string::npos) {
@@ -949,10 +939,6 @@ public:
                 inputsArray = root["events"];
             } else if (root.contains("actions") && root["actions"].isArray()) {
                 inputsArray = root["actions"];
-            } else if (root.contains("macro") && root["macro"].isArray()) {
-                inputsArray = root["macro"];
-            } else if (root.contains("clicks") && root["clicks"].isArray()) {
-                inputsArray = root["clicks"];
             } else {
                 outError = "Nieznana struktura JSON (brak tablicy inputs/events).";
                 return false;
@@ -975,24 +961,17 @@ public:
                 MacroAction act;
                 if (item.contains("frame")) act.frame = item["frame"].asInt().unwrapOr(0);
                 else if (item.contains("f")) act.frame = item["f"].asInt().unwrapOr(0);
-                else if (item.contains("tick")) act.frame = item["tick"].asInt().unwrapOr(0);
 
                 if (item.contains("down")) {
                     act.down = item["down"].isBool() ? item["down"].asBool().unwrapOr(true) : (item["down"].asInt().unwrapOr(1) != 0);
                 } else if (item.contains("hold")) {
                     act.down = item["hold"].isBool() ? item["hold"].asBool().unwrapOr(true) : (item["hold"].asInt().unwrapOr(1) != 0);
-                } else if (item.contains("push")) {
-                    act.down = item["push"].isBool() ? item["push"].asBool().unwrapOr(true) : (item["push"].asInt().unwrapOr(1) != 0);
-                } else if (item.contains("pressed")) {
-                    act.down = item["pressed"].isBool() ? item["pressed"].asBool().unwrapOr(true) : (item["pressed"].asInt().unwrapOr(1) != 0);
                 }
 
                 if (item.contains("player2")) {
                     act.player2 = item["player2"].isBool() ? item["player2"].asBool().unwrapOr(false) : (item["player2"].asInt().unwrapOr(0) != 0);
                 } else if (item.contains("2p")) {
                     act.player2 = item["2p"].isBool() ? item["2p"].asBool().unwrapOr(false) : (item["2p"].asInt().unwrapOr(0) != 0);
-                } else if (item.contains("p2")) {
-                    act.player2 = item["p2"].isBool() ? item["p2"].asBool().unwrapOr(false) : (item["p2"].asInt().unwrapOr(0) != 0);
                 }
 
                 act.time = static_cast<double>(act.frame) / fpsInOut;
@@ -1012,46 +991,8 @@ public:
             return true;
         }
 
-        // 5. Zwykly plik tekstowy .txt (odrzucamy pliki binarne z bajtami NUL)
-        for (uint8_t b : bytes) {
-            if (b == 0) {
-                outError = "Nieobslugiwany binarny format pliku makra.";
-                return false;
-            }
-        }
-
-        std::istringstream stream(content);
-        std::string line;
-        while (std::getline(stream, line)) {
-            if (line.empty() || line[0] == '#') continue;
-            std::istringstream ls(line);
-            int frame = 0;
-            int hold = -1;
-            int p2 = 0;
-            if (ls >> frame) {
-                if (ls >> hold) {
-                    ls >> p2;
-                    MacroAction act;
-                    act.frame = frame;
-                    act.down = (hold != 0);
-                    act.player2 = (p2 != 0);
-                    act.time = static_cast<double>(frame) / fpsInOut;
-                    outActions.push_back(act);
-                }
-            }
-        }
-
-        if (outActions.empty()) {
-            outError = "Nie znaleziono zadnych klikniec w pliku makra.";
-            return false;
-        }
-
-        outFormat = "TXT";
-        std::sort(outActions.begin(), outActions.end(), [](const MacroAction& a, const MacroAction& b) {
-            if (a.frame != b.frame) return a.frame < b.frame;
-            return a.down && !b.down;
-        });
-        return true;
+        outError = "Wybierz plik makra z Mega Hacka (.gdr2, .gdr, .mhr lub .json).";
+        return false;
     }
 
     static bool simulateShiftedClick(
@@ -1542,7 +1483,7 @@ protected:
         auto winSize = m_mainLayer->getContentSize();
         float cx = winSize.width / 2.f;
 
-        // 1. Wybór pliku makra
+        // 1. Wybór pliku makra z Mega Hacka
         m_macroLabel = CCLabelBMFont::create("Makro: brak", "goldFont.fnt");
         m_macroLabel->setScale(0.43f);
         m_macroLabel->setPosition({cx - 60.f, winSize.height - 48.f});
@@ -1553,7 +1494,7 @@ protected:
         pickBtn->setPosition({cx + 125.f, winSize.height - 48.f});
         m_buttonMenu->addChild(pickBtn);
 
-        // 2. FPS makra + szybkie presety: 60, 144, 240, 360, 720
+        // 2. FPS makra + presety: 60, 144, 240, 360, 720
         auto fpsTitle = CCLabelBMFont::create("FPS:", "bigFont.fnt");
         fpsTitle->setScale(0.40f);
         fpsTitle->setAnchorPoint({0.f, 0.5f});
@@ -1649,7 +1590,7 @@ protected:
         keyBtn->setPosition({330.f, 62.f});
         m_buttonMenu->addChild(keyBtn);
 
-        // 9. Przyciski na dole: Analizuj na poziomie + Wczytaj zapisaną analizę
+        // 9. Przyciski na dole: Analizuj na poziomie + Użyj zapisanej
         size_t savedClicksCount = 0;
         bool hasCache = LevelCacheManager::hasSavedForLevel(PlayLayer::get(), &savedClicksCount);
 
@@ -1670,7 +1611,6 @@ protected:
         m_statusLabel->setPosition({cx, 44.f});
         m_mainLayer->addChild(m_statusLabel);
 
-        // Automatyczne odświeżenie podglądu pliku jeśli był już wcześniej wybrany
         if (!settings.macroPath.empty()) {
             std::string err, fmtName;
             double fps = settings.macroFPS;
@@ -1745,8 +1685,8 @@ protected:
     void onPickMacro(CCObject*) {
         file::FilePickOptions options;
         options.filters.push_back({
-            "Pliki Makr GD",
-            {"*.gdr2", "*.gdr", "*.mhr", "*.json", "*.txt", "*.*"}
+            "Makra Mega Hack",
+            {"*.gdr2", "*.gdr", "*.mhr", "*.json", "*.*"}
         });
 
         Ref<ModPopup> self = this;
