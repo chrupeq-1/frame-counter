@@ -1005,7 +1005,6 @@ public:
         testActions[targetActionIdx].time = std::max(0.0, shiftedTime);
 
         if (isDown) {
-            // Jesli przesuwamy klik (press) do przodu, jego puszczenie (release) nie moze byc wczesniej
             for (size_t i = targetActionIdx + 1; i < testActions.size(); ++i) {
                 if (testActions[i].player2 == isP2 && !testActions[i].down) {
                     if (testActions[i].time <= testActions[targetActionIdx].time) {
@@ -1015,7 +1014,6 @@ public:
                 }
             }
         } else {
-            // Jesli przesuwamy puszczenie (release) do tylu, nie moze byc przed swoim klikiem (press)
             for (size_t i = targetActionIdx; i > 0; --i) {
                 size_t prevIdx = i - 1;
                 if (testActions[prevIdx].player2 == isP2 && testActions[prevIdx].down) {
@@ -1025,7 +1023,6 @@ public:
                     break;
                 }
             }
-            // Nie moze tez nachodzic na kolejny klik tego samego gracza
             for (size_t i = targetActionIdx + 1; i < testActions.size(); ++i) {
                 if (testActions[i].player2 == isP2 && testActions[i].down) {
                     if (testActions[targetActionIdx].time >= testActions[i].time) {
@@ -1040,6 +1037,8 @@ public:
             return a.time < b.time;
         });
 
+        playLayer->handleButton(false, 1, true);
+        playLayer->handleButton(false, 1, false);
         playLayer->resetLevel();
 
         constexpr double physStep = 1.0 / 240.0;
@@ -1074,9 +1073,12 @@ public:
         std::vector<AnalyzedAction> results;
         if (!playLayer || !playLayer->m_player1 || actions.empty()) return results;
 
+        playLayer->handleButton(false, 1, true);
+        playLayer->handleButton(false, 1, false);
         playLayer->resetLevel();
+
         constexpr double physStep = 1.0 / 240.0;
-        double maxTime = actions.back().time + 0.6;
+        double maxTime = actions.back().time + 0.75;
         uint64_t tick = 0;
         size_t cursor = 0;
         int actionCounter = 0;
@@ -1123,13 +1125,12 @@ public:
         double baseTime = actions[actIdx].time;
         bool isDown = actions[actIdx].down;
         bool isP2 = actions[actIdx].player2;
-        double evalEndTime = std::min(maxTime, std::max(baseTime + 0.45, nextActionTime + 0.18));
+        double evalEndTime = std::min(maxTime, std::max(baseTime + 0.75, nextActionTime + 0.30));
 
         double earliestBound = std::max(0.0, baseTime - maxWindowSec);
         double latestBound = baseTime + maxWindowSec;
 
         if (!isDown) {
-            // Dla puszczenia (release) ograniczamy zakres do przedzialu [poprzedni_klik, nastepny_klik]
             for (size_t i = actIdx; i > 0; --i) {
                 size_t prevIdx = i - 1;
                 if (actions[prevIdx].player2 == isP2 && actions[prevIdx].down) {
@@ -1383,7 +1384,6 @@ static void spawnActionIndicator(CCNode* parentLayer, CCPoint pos, double window
     ccColor4F innerColor = {color.r / 255.f, color.g / 255.f, color.b / 255.f, 1.f};
 
     if (!isRelease) {
-        // Okrag dla wciecia (klikniecia)
         constexpr int segments = 48;
         constexpr float radius = 15.5f;
         constexpr float pi = 3.14159265358979323846f;
@@ -1396,7 +1396,6 @@ static void spawnActionIndicator(CCNode* parentLayer, CCPoint pos, double window
             drawNode->drawSegment(p1, p2, 2.1f, innerColor);
         }
     } else {
-        // Romb dla puszczenia przycisku (Wave / Ship / Robot)
         constexpr float r = 16.5f;
         CCPoint pts[4] = {{0.f, r}, {r, 0.f}, {0.f, -r}, {-r, 0.f}};
         for (int i = 0; i < 4; ++i) {
@@ -1644,6 +1643,18 @@ public:
         ModSettings::get().isAnalysisScreenOpen = false;
     }
 
+    void registerWithTouchDispatcher() override {
+        auto dispatcher = CCDirector::sharedDirector()->getTouchDispatcher();
+        int prio = dispatcher->getTargetPrio();
+        dispatcher->addTargetedDelegate(this, prio, true);
+        if (m_buttonMenu) {
+            m_buttonMenu->setTouchPriority(prio - 1);
+        }
+        if (m_confirmMenu) {
+            m_confirmMenu->setTouchPriority(prio - 2);
+        }
+    }
+
     bool init() override {
         if (!CCLayerColor::initWithColor({12, 15, 24, 255})) return false;
 
@@ -1654,7 +1665,6 @@ public:
         this->setContentSize(winSize);
         this->setID("fwc-fullscreen-analysis");
         this->setTouchEnabled(true);
-        this->setTouchPriority(-500);
         this->setKeypadEnabled(true);
 
         this->m_mainLayer = CCLayer::create();
@@ -1663,7 +1673,6 @@ public:
 
         this->m_buttonMenu = CCMenu::create();
         this->m_buttonMenu->setPosition({0.f, 0.f});
-        this->m_buttonMenu->setTouchPriority(-502);
         this->m_mainLayer->addChild(this->m_buttonMenu, 10);
 
         float cx = winSize.width / 2.f;
@@ -1702,13 +1711,11 @@ public:
         m_subLabel->setPosition({cx, cy - 46.f});
         this->m_mainLayer->addChild(m_subLabel, 2);
 
-        // Przycisk wyjscia podczas trwania analizy
         auto abortSpr = ButtonSprite::create("Wyjdz", "goldFont.fnt", "GJ_button_06.png", 0.80f);
         m_abortBtn = CCMenuItemSpriteExtra::create(abortSpr, this, menu_selector(FullScreenAnalysisLayer::onAskAbort));
         m_abortBtn->setPosition({cx, cy - 94.f});
         this->m_buttonMenu->addChild(m_abortBtn);
 
-        // Przyciski po zakonczeniu analizy: Powtorka i Wyjdz
         auto replaySpr = ButtonSprite::create("Powtorka", "goldFont.fnt", "GJ_button_01.png", 0.82f);
         m_replayBtn = CCMenuItemSpriteExtra::create(replaySpr, this, menu_selector(FullScreenAnalysisLayer::onReplayLevel));
         m_replayBtn->setPosition({cx - 86.f, cy - 94.f});
@@ -1725,7 +1732,7 @@ public:
         return true;
     }
 
-    void keyDown(enumKeyCodes key) override {
+    void keyDown(enumKeyCodes key, double timestamp) override {
         if (m_isConfirmOpen) {
             if (key == KEY_Escape) onCancelAbort(nullptr);
             return;
@@ -1743,7 +1750,7 @@ public:
             onAskAbort(nullptr);
             return;
         }
-        FLAlertLayer::keyDown(key);
+        FLAlertLayer::keyDown(key, timestamp);
     }
 
     void keyBackClicked() override {
@@ -1828,21 +1835,21 @@ public:
         auto fwcPL = static_cast<FWCPlayLayer*>(pl);
         auto& settings = ModSettings::get();
 
-        // Krok 0: Pozwalamy wyrenderowac ekran startowy 0% na pierwszej klatce
         if (m_initStage == 0) {
             m_initStage = 1;
             return;
         }
 
-        // Krok 1: Zbieramy bazowe pozycje wszystkich klikniec oraz puszczen z makra
         if (m_initStage == 1) {
             unpausePlayLayerIfNeeded();
             fwcPL->setSimInternal(true);
 
             m_workingActions = MacroAnalyzer::collectBaseActions(pl, settings.loadedActions);
             m_evalCursor = 0;
-            m_evalMaxTime = settings.loadedActions.empty() ? 0.0 : (settings.loadedActions.back().time + 0.6);
+            m_evalMaxTime = settings.loadedActions.empty() ? 0.0 : (settings.loadedActions.back().time + 0.75);
 
+            pl->handleButton(false, 1, true);
+            pl->handleButton(false, 1, false);
             pl->resetLevel();
             fwcPL->setSimInternal(false);
 
@@ -1857,7 +1864,6 @@ public:
             return;
         }
 
-        // Krok 2: Stopniowa symulacja okienek klatek dla kazdego klika i puszczenia
         size_t total = std::min(m_workingActions.size(), settings.loadedActions.size());
         size_t maxPerFrame = std::max<size_t>(1, total / 35);
         size_t processedThisFrame = 0;
@@ -1881,7 +1887,6 @@ public:
             );
 
             m_workingActions[k].window60Hz = win60;
-            // Akcja liczy sie jako istotny timing jesli okno przetrwania wynosi <= 12 klatek
             m_workingActions[k].valid = (win60 > 0.0 && win60 <= 12.0);
 
             m_evalCursor++;
@@ -1896,6 +1901,8 @@ public:
         updateProgressUI(m_evalCursor, total);
 
         if (m_evalCursor >= total) {
+            pl->handleButton(false, 1, true);
+            pl->handleButton(false, 1, false);
             pl->resetLevel();
             fwcPL->setSimInternal(false);
 
@@ -1952,7 +1959,7 @@ public:
 
         m_confirmMenu = CCMenu::create();
         m_confirmMenu->setPosition({0.f, 0.f});
-        m_confirmMenu->setTouchPriority(-505);
+        m_confirmMenu->setTouchPriority(this->getTouchPriority() - 2);
         m_confirmBackdrop->addChild(m_confirmMenu, 3);
 
         auto yesSpr = ButtonSprite::create("Tak, wyjdz", "goldFont.fnt", "GJ_button_06.png", 0.65f);
@@ -2404,10 +2411,10 @@ protected:
         }
         settings.detectedFormat = fmtName;
 
+        this->onClose(nullptr);
+
         auto fullScreen = FullScreenAnalysisLayer::create();
         fullScreen->show();
-
-        this->onClose(nullptr);
     }
 };
 
