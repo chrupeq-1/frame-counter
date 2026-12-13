@@ -400,25 +400,25 @@ private:
             uint64_t delta = 0;
 
             switch (bitMode) {
-                case 0: // Standard GDR2 Classic (non-platformer): bit 0 = down, bit 1 = p2, bits 2+ = delta
+                case 0:
                     down = (packed & 1) != 0;
                     isP2 = ((packed >> 1) & 1) != 0;
                     btn = 1;
                     delta = packed >> 2;
                     break;
-                case 1: // Standard GDR2 Platformer: bit 0 = down, bit 1 = p2, bits 2..3 = btn, bits 4+ = delta
+                case 1:
                     down = (packed & 1) != 0;
                     isP2 = ((packed >> 1) & 1) != 0;
                     btn = (packed >> 2) & 3;
                     delta = packed >> 4;
                     break;
-                case 2: // Wariant: bit 0 = down, bits 1..2 = btn, bit 3 = p2, bits 4+ = delta
+                case 2:
                     down = (packed & 1) != 0;
                     btn = (packed >> 1) & 3;
                     isP2 = ((packed >> 3) & 1) != 0;
                     delta = packed >> 4;
                     break;
-                case 3: // Wariant: bit 0 = down, bits 1+ = delta
+                case 3:
                     down = (packed & 1) != 0;
                     isP2 = false;
                     btn = 1;
@@ -454,14 +454,12 @@ private:
         }
 
         double score = 100.0;
-        // Kluczowe: w GDR2 strumien inputow konczy sie dokladnie na koncu pliku!
         if (pos == m_buf.size()) {
             score += 1000.0;
         } else {
             return false;
         }
 
-        // Dopasowanie trybu platformer/classic z naglowka
         if (!isPlatformer && bitMode == 0) score += 250.0;
         if (isPlatformer && bitMode == 1) score += 250.0;
 
@@ -1553,7 +1551,6 @@ static void spawnActionCircle(CCNode* parentLayer, CCPoint pos, double window60H
     container->setPosition(pos);
     container->setZOrder(500);
 
-    // Male, idealnie gladkie koleczko (zarowno dla klikniecia jak i puszczenia)
     constexpr int segments = 48;
     constexpr float radius = 7.5f;
     constexpr float pi = 3.14159265358979323846f;
@@ -1561,7 +1558,7 @@ static void spawnActionCircle(CCNode* parentLayer, CCPoint pos, double window60H
     CCPoint verts[segments];
     for (int i = 0; i < segments; ++i) {
         float angle = (2.f * pi * i) / segments;
-        verts[i] = {std::cos(angle) * radius, std::sin(angle) * radius};
+        verts[i] = ccp(std::cos(angle) * radius, std::sin(angle) * radius);
     }
 
     auto drawNode = CCDrawNode::create();
@@ -1569,7 +1566,6 @@ static void spawnActionCircle(CCNode* parentLayer, CCPoint pos, double window60H
     ccColor4F blackBorder = {0.f, 0.f, 0.f, 1.f};
     ccColor4F innerColor = {color.r / 255.f, color.g / 255.f, color.b / 255.f, 1.f};
 
-    // Ciagly zamkniety wielokat: najpierw czarna obwodka, potem kolorowy srodek
     drawNode->drawPolygon(verts, segments, transparent, 2.0f, blackBorder);
     drawNode->drawPolygon(verts, segments, transparent, 1.1f, innerColor);
     container->addChild(drawNode, 1);
