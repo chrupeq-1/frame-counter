@@ -39,6 +39,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -279,6 +280,158 @@ static bool loadBinaryGDR(const std::vector<uint8_t>& bytes, double& fps, Macro&
 }
 #endif
 
+
+// Native GDR2 reader. The GDR2 stream uses LEB128 integers, length-prefixed
+// strings, big-endian float/double values, and delta-packed input frames.
+// This implementation intentionally has no external <gdr/gdr.hpp> dependency.
+static bool parseBinaryGDR2(const std::vector<uint8_t>& bytes, Macro& m, std::string& err) {
+    size_t pos = 0;
+    auto fail = [&](const char* message) {
+        err = message;
+        return false;
+    };
+
+    auto readVar = [&](uint64_t& out) -> bool {
+        out = 0;
+        unsigned shift = 0;
+        for (unsigned n = 0; n < 10; ++n) {
+            if (pos >= bytes.size() || shift >= 64) return false;
+            uint8_t b = bytes[pos++];
+            if (shift == 63 && (b & 0x7e)) return false;
+            out |= static_cast<uint64_t>(b & 0x7f) << shift;
+            if (!(b & 0x80)) return true;
+            shift += 7;
+        }
+        return false;
+    };
+
+    auto readString = [&](std::string& out) -> bool {
+        uint64_t len = 0;
+        if (!readVar(len) || len > bytes.size() - pos) return false;
+        out.assign(reinterpret_cast<const char*>(bytes.data() + pos), static_cast<size_t>(len));
+        pos += static_cast<size_t>(len);
+        return true;
+    };
+
+    auto readBigFloat = [&](float& out) -> bool {
+        if (bytes.size() - pos < 4) return false;
+        uint32_t bits = (static_cast<uint32_t>(bytes[pos]) << 24) |
+                        (static_cast<uint32_t>(bytes[pos + 1]) << 16) |
+                        (static_cast<uint32_t>(bytes[pos + 2]) << 8) |
+                        static_cast<uint32_t>(bytes[pos + 3]);
+        pos += 4;
+        std::memcpy(&out, &bits, sizeof(out));
+        return true;
+    };
+
+    auto readBigDouble = [&](double& out) -> bool {
+        if (bytes.size() - pos < 8) return false;
+        uint64_t bits = 0;
+        for (int n = 0; n < 8; ++n) bits = (bits << 8) | bytes[pos++];
+        std::memcpy(&out, &bits, sizeof(out));
+        return true;
+    };
+
+    if (bytes.size() < 4 || bytes[0] != 'G' || bytes[1] != 'D' || bytes[2] != 'R')
+        return fail("To nie jest plik GDR.");
+    pos = 3;
+
+    uint64_t version = 0;
+    std::string inputTag, author, description, botName, levelName;
+    if (!readVar(version) || version != 2)
+        return fail("Nieobslugiwana wersja pliku GDR (wymagany GDR2).");
+    if (!readString(inputTag) || !readString(author) || !readString(description))
+        return fail("Uszkodzony naglowek/metadane GDR2.");
+
+    float duration = 0.f;
+    uint64_t gameVersion = 0, seed = 0, coins = 0, ldm = 0, platformer = 0;
+    double framerate = 0.0;
+    if (!readBigFloat(duration) || !readVar(gameVersion) || !readBigDouble(framerate) ||
+        !readVar(seed) || !readVar(coins) || !readVar(ldm) || !readVar(platformer))
+        return fail("Niekompletne metadane GDR2.");
+    uint64_t botVersion = 0, levelId = 0;
+    if (!readString(botName) || !readVar(botVersion) || !readVar(levelId) || !readString(levelName))
+        return fail("Niekompletne informacje o bocie/poziomie w GDR2.");
+
+    uint64_t replayExtensionSize = 0;
+    if (!readVar(replayExtensionSize) || replayExtensionSize > bytes.size() - pos)
+        return fail("Nieprawidlowy blok rozszerzen GDR2.");
+    pos += static_cast<size_t>(replayExtensionSize);
+
+    // Death frames are delta encoded. They are metadata only for this mod.
+    uint64_t deathCount = 0;
+    if (!readVar(deathCount) || deathCount > 10000000)
+        return fail("Nieprawidlowa liczba death-frame w GDR2.");
+    uint64_t deathFrame = 0;
+    for (uint64_t n = 0; n < deathCount; ++n) {
+        uint64_t delta = 0;
+        if (!readVar(delta) || delta > UINT64_MAX - deathFrame)
+            return fail("Uszkodzona lista death-frame w GDR2.");
+        deathFrame += delta;
+    }
+
+    uint64_t inputCount = 0, p1Count = 0;
+    if (!readVar(inputCount) || !readVar(p1Count) ||
+        inputCount == 0 || inputCount > 10000000 || p1Count > inputCount)
+        return fail("GDR2 nie zawiera poprawnej listy inputow.");
+
+    m.actions.clear();
+    m.actions.reserve(static_cast<size_t>(inputCount));
+    uint64_t frame = 0;
+    for (uint64_t n = 0; n < inputCount; ++n) {
+        uint64_t packed = 0;
+        if (!readVar(packed)) return fail("Niekompletny event input w GDR2.");
+
+        MacroAction action;
+        action.player2 = n >= p1Count;
+        if (n == p1Count) frame = 0; // P2 frame deltas start from zero independently.
+
+        if (platformer != 0) {
+            const uint64_t delta = packed >> 3;
+            if (delta > UINT64_MAX - frame) return fail("Przepelnienie numeru klatki w GDR2.");
+            frame += delta;
+            action.button = static_cast<int>((packed >> 1) & 0x3);
+            action.down = (packed & 1) != 0;
+            if (action.button < 1 || action.button > 3)
+                return fail("Nieobslugiwany przycisk platformerowy w GDR2.");
+        } else {
+            const uint64_t delta = packed >> 1;
+            if (delta > UINT64_MAX - frame) return fail("Przepelnienie numeru klatki w GDR2.");
+            frame += delta;
+            action.button = 1;
+            action.down = (packed & 1) != 0;
+        }
+        action.frame = frame;
+        m.actions.push_back(action);
+
+        // GDR2 may append per-input extension blobs when an input tag is set.
+        if (!inputTag.empty()) {
+            uint64_t inputExtSize = 0;
+            if (!readVar(inputExtSize) || inputExtSize > bytes.size() - pos)
+                return fail("Nieprawidlowe rozszerzenie eventu GDR2.");
+            pos += static_cast<size_t>(inputExtSize);
+        }
+    }
+
+    if (!std::isfinite(framerate) || framerate < 1.0 || framerate > 20000.0)
+        return fail("GDR2 zawiera nieprawidlowy TPS/framerate.");
+
+    std::stable_sort(m.actions.begin(), m.actions.end(),
+        [](const MacroAction& a, const MacroAction& b) { return a.frame < b.frame; });
+
+    m.fps = framerate;
+    m.gameVersion = static_cast<int>(std::min<uint64_t>(gameVersion, INT_MAX));
+    m.levelId = static_cast<uint32_t>(std::min<uint64_t>(levelId, UINT32_MAX));
+    m.levelName = levelName;
+    m.hasLevelMetadata = m.levelId > 0 || !m.levelName.empty();
+    m.replaySeed = static_cast<int>(std::min<uint64_t>(seed, INT_MAX));
+    m.hasReplaySeed = seed != 0;
+    m.platformer = platformer != 0;
+    m.hasModeMetadata = true;
+    m.format = "GDR2";
+    return true;
+}
+
 static bool parseJsonMacro(const std::string& content, double& fps, Macro& m, std::string& err) {
     auto parsed = matjson::parse(content);
     if (!parsed.isOk()) { err = "Blad skladni JSON makra."; return false; }
@@ -466,11 +619,15 @@ static bool loadMacroFile(const std::string& path, double fpsHint, Macro& out, s
     } else if (isText) {
         ok = parseTxtMacro(std::string(bytes.begin(), bytes.end()), m.fps, m, err);
     } else {
+        if (bytes.size() >= 4 && bytes[0] == 'G' && bytes[1] == 'D' && bytes[2] == 'R' && bytes[3] == 2) {
+            ok = parseBinaryGDR2(bytes, m, err);
+        } else {
 #if FWC_USE_GDR
-        ok = loadBinaryGDR(bytes, m.fps, m, err);
+            ok = loadBinaryGDR(bytes, m.fps, m, err);
 #else
-        err = "Format binarny wymaga biblioteki GDR (FWC_USE_GDR=1). Uzyj JSON lub TXT.";
+            err = "Nieobslugiwany format binarny. Ten plik nie jest GDR2.";
 #endif
+        }
     }
     if (!ok) return false;
     if (!std::isfinite(m.fps) || m.fps < 1.0 || m.fps > 20000.0) {
@@ -1966,7 +2123,7 @@ protected:
 
     void onPickMacro(CCObject*) {
         file::FilePickOptions options;
-        options.filters.push_back({"Makra GD / Mega Hack (obslugiwane)", {"*.mhr.json", "*.gdr2", "*.json", "*.txt"}});
+        options.filters.push_back({"Makra GD / Mega Hack (obslugiwane)", {"*.mhr.json", "*.gdr2", "*.gdr", "*.json", "*.txt"}});
 
         Ref<ModPopup> self = this;
         async::spawn(
