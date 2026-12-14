@@ -570,8 +570,11 @@ private:
     std::vector<CCSprite*> m_glowSprites;
     CCLabelBMFont* m_macroStatusLabel = nullptr;
     int m_lastHighlightedIdx = -1;
+    std::string m_warn;
 
 public:
+    void setWarning(const std::string& w) { m_warn = w; }
+
     static CounterHUD* create() {
         auto ret = new CounterHUD();
         if (ret && ret->init()) { ret->autorelease(); return ret; }
@@ -650,8 +653,13 @@ public:
             m_macroStatusLabel->setString(fmt::format("Makro: PAUZA ({})", total).c_str());
             m_macroStatusLabel->setColor({255, 210, 100});
         } else {
-            m_macroStatusLabel->setString(fmt::format("Makro: ON ({}/{})", executed, total).c_str());
-            m_macroStatusLabel->setColor({115, 245, 130});
+            if (m_warn.empty()) {
+                m_macroStatusLabel->setString(fmt::format("Makro: ON ({}/{})", executed, total).c_str());
+                m_macroStatusLabel->setColor({115, 245, 130});
+            } else {
+                m_macroStatusLabel->setString(fmt::format("Makro ({}/{}) {}", executed, total, m_warn).c_str());
+                m_macroStatusLabel->setColor({255, 110, 110});
+            }
         }
     }
 
@@ -685,6 +693,8 @@ public:
         m_lastHighlightedIdx = idx;
     }
 
+    ~CounterHUD() override;
+
     void resetCounts() {
         for (size_t i = 0; i < m_counts.size(); ++i) {
             m_counts[i] = 0;
@@ -694,6 +704,18 @@ public:
         }
         m_lastHighlightedIdx = -1;
     }
+};
+
+// Wezel na kolka w swiecie gry - po zniszczeniu sam zeruje wskaznik w Driverze
+class OverlayNode : public CCNode {
+public:
+    static OverlayNode* create() {
+        auto ret = new OverlayNode();
+        if (ret && ret->init()) { ret->autorelease(); return ret; }
+        CC_SAFE_DELETE(ret);
+        return nullptr;
+    }
+    ~OverlayNode() override;
 };
 
 // ============================================================================
@@ -767,13 +789,15 @@ public:
 
     bool raw = false;          // true = wywolanie wewnetrzne, hook ma przepuscic do oryginalu
     double acc = 0.0;          // akumulator czasu (sekundy) dla odtwarzania
-    bool needBase = true;      // pierwszy krok po resecie ustawia baseProgress
-    int baseProgress = 0;
+    bool needBase = true;      // pierwszy krok po resecie zeruje licznik klatek makra
+    int mf = 0;                // licznik klatek MAKRA (1 wywolanie kroku = 1 klatka makra)
     size_t cursor = 0;
     int lastRel = -1;
 
-    // monitor zgodnosci TPS gry z FPS makra
-    int monN = 0, monBad = 0;
+    // pomiar TPS gry wzgledem FPS makra
+    int monN = 0;
+    long monSteps = 0;
+    double measuredRatio = 1.0;  // ile krokow gry przypada na 1 klatke makra
     bool tpsMismatch = false;
     bool tpsWarned = false;
 
@@ -793,10 +817,22 @@ public:
                (gl->m_player2 && gl->m_player2->m_isDead);
     }
 
-    void resetMonitor() { monN = 0; monBad = 0; tpsMismatch = false; tpsWarned = false; }
+    void resetMonitor() {
+        monN = 0; monSteps = 0; measuredRatio = 1.0;
+        tpsMismatch = false; tpsWarned = false;
+    }
 
-    // Wykonuje DOKLADNIE jeden krok fizyki gry (weryfikowany licznikiem klatek).
-    // Wymaga raw == true. Zwraca ile krokow gra faktycznie zrobila.
+    // Wylicza, czy gra liczy tyle samo krokow na sekunde co makro.
+    // ratio = kroki gry na 1 klatke makra (240 TPS gra vs 240 makro = 1.0,
+    // 480 vs 240 = 2.0). Liczone tylko z PIERWSZYCH prob (bez dopychania).
+    void evaluateTps() {
+        if (monN < 48) return;
+        measuredRatio = static_cast<double>(monSteps) / static_cast<double>(monN);
+        tpsMismatch = std::abs(measuredRatio - 1.0) > 0.10;
+    }
+
+    // Wykonuje jedna KLATKE MAKRA = 1/fps sekundy czasu gry. Gdy TPS gry == FPS
+    // makra, to dokladnie 1 krok fizyki. Wymaga raw == true.
     static int stepOnce(GJBaseGameLayer* gl, double fps) {
         auto& d = get();
         float dt = static_cast<float>(1.0 / fps);
@@ -805,11 +841,12 @@ public:
         int adv = progressOf(gl) - before;
 
         d.monN++;
-        if (adv != 1) d.monBad++;
-        if (d.monN >= 480 && d.monBad * 20 > d.monN) d.tpsMismatch = true;
+        d.monSteps += adv;
+        if (d.monN >= 48 && (d.monN % 16) == 0) d.evaluateTps();
 
-        // zaokraglenia floatow potrafia dac 0 krokow - dopychamy minimalnym dt
-        for (int tries = 0; adv == 0 && tries < 3; ++tries) {
+        // zaokraglenia floatow potrafia dac 0 krokow - dopychamy minimalnym dt,
+        // ale TYLKO gdy TPS gry zgadza sie z makrem (inaczej znieksztalcilibysmy czas)
+        for (int tries = 0; adv == 0 && tries < 3 && !d.tpsMismatch; ++tries) {
             gl->update(dt * 0.01f);
             adv = progressOf(gl) - before;
         }
@@ -819,17 +856,27 @@ public:
     void releaseAll(GJBaseGameLayer* gl) {
         if (!gl) return;
         for (int b = 1; b <= 3; ++b) {
-            gl->handleButton(false, b, true);
-            gl->handleButton(false, b, false);
+            if (gl->m_player1) gl->handleButton(false, b, true);
+            if (gl->m_player2) gl->handleButton(false, b, false);
         }
     }
 
-    void onLevelReset(GJBaseGameLayer* gl) {
+    // Lekki reset stanu (bez dotykania gry) - bezpieczny nawet w init()
+    void resetState() {
         acc = 0.0;
         needBase = true;
-        baseProgress = 0;
+        mf = 0;
         cursor = 0;
         lastRel = -1;
+    }
+
+    // Mod dziala tylko w zwyklym PlayLayer z gotowym HUD (nie w edytorze).
+    // Wersja z argumentem sprawdza, ze HUD nalezy wlasnie do TEGO PlayLayer.
+    bool active() const { return hud != nullptr; }
+    bool activeFor(CCNode* layer) const { return hud != nullptr && layer && hud->getParent() == layer; }
+
+    void onLevelReset(GJBaseGameLayer* gl) {
+        resetState();
         releaseAll(gl);
 
         auto& S = ModSettings::get();
@@ -882,6 +929,16 @@ public:
         }
     }
 };
+
+inline CounterHUD::~CounterHUD() {
+    auto& d = Driver::get();
+    if (d.hud == this) d.hud = nullptr;
+}
+
+inline OverlayNode::~OverlayNode() {
+    auto& d = Driver::get();
+    if (d.worldOverlay == this) d.worldOverlay = nullptr;
+}
 
 // ============================================================================
 // 7. ANALIZATOR OKIEN KLATEK
@@ -964,7 +1021,9 @@ public:
 
             if (Driver::get().tpsMismatch) {
                 failed = true;
-                failMsg = "TPS gry nie zgadza sie z FPS makra! Ustaw TPS bypass = FPS makra.";
+                int macroTps = static_cast<int>(std::round(m.fps));
+                int gameTps = static_cast<int>(std::round(m.fps * Driver::get().measuredRatio));
+                failMsg = fmt::format("Gra liczy ~{} TPS, makro {}. Ustaw TPS bypass w MH na {}.", gameTps, macroTps, macroTps);
                 return;
             }
             if (msSince(start) >= budgetMs) return;
@@ -986,10 +1045,10 @@ private:
     int baseFailStreak = 0;
     bool anyBaseOk = false;
 
-    bool trialRunning = false, trialOk = false, tNeedBase = true;
+    bool trialRunning = false, trialOk = false;
     std::vector<MacroAction> tIn;
     size_t tCur = 0;
-    int tBase = 0, tEnd = 0, tWait = 0;
+    int tMf = 0, tEnd = 0, tWait = 0;
 
     static double msSince(std::chrono::steady_clock::time_point s) {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s).count();
@@ -1037,7 +1096,7 @@ private:
             [](const MacroAction& a, const MacroAction& b) { return a.frame < b.frame; });
 
         tCur = 0;
-        tNeedBase = true;
+        tMf = 0;
         tWait = 0;
         tEnd = endF;
         trialRunning = true;
@@ -1120,8 +1179,7 @@ private:
                 pl->update(static_cast<float>(1.0 / m.fps)); // czekamy az gra wystartuje po resecie
                 if (++tWait > 4000) { trialOk = false; done = true; }
             } else {
-                if (tNeedBase) { tBase = Driver::progressOf(pl); tNeedBase = false; }
-                int rel = Driver::progressOf(pl) - tBase;
+                int rel = tMf;
 
                 while (tCur < tIn.size() && tIn[tCur].frame <= rel) {
                     const auto& a = tIn[tCur];
@@ -1130,10 +1188,12 @@ private:
                 }
 
                 Driver::stepOnce(pl, m.fps);
+                ++tMf;
 
-                if (Driver::isDead(pl)) { trialOk = false; done = true; }
+                if (d.tpsMismatch) { trialOk = false; done = true; }
+                else if (Driver::isDead(pl)) { trialOk = false; done = true; }
                 else if (pl->m_hasCompletedLevel) { trialOk = true; done = true; }
-                else if (Driver::progressOf(pl) - tBase >= tEnd) { trialOk = true; done = true; }
+                else if (tMf >= tEnd) { trialOk = true; done = true; }
             }
 
             if (!done && ((++iter & 31) == 0) && msSince(start) >= budgetMs) break;
@@ -1153,7 +1213,7 @@ class $modify(FWCBaseGameLayer, GJBaseGameLayer) {
         auto& d = Driver::get();
         auto pl = PlayLayer::get();
 
-        if (!pl || static_cast<GJBaseGameLayer*>(pl) != this || d.raw) {
+        if (!pl || static_cast<GJBaseGameLayer*>(pl) != this || d.raw || !d.activeFor(pl)) {
             GJBaseGameLayer::update(dt);
             return;
         }
@@ -1179,14 +1239,15 @@ class $modify(FWCBaseGameLayer, GJBaseGameLayer) {
 
         int guard = 0;
         while (d.acc >= stepDt - 1e-9 && guard++ < 64) {
-            if (d.needBase) { d.baseProgress = Driver::progressOf(this); d.needBase = false; }
+            if (d.needBase) { d.mf = 0; d.needBase = false; }
 
-            int rel = Driver::progressOf(this) - d.baseProgress;
-            d.applyMacroInputs(this, rel);
+            // inputy wg licznika klatek MAKRA - nie zalezy od TPS ustawionego w grze
+            d.applyMacroInputs(this, d.mf);
 
             d.raw = true;
             Driver::stepOnce(this, S.macro.fps);
             d.raw = false;
+            d.mf++;
 
             d.acc -= stepDt;
 
@@ -1195,36 +1256,52 @@ class $modify(FWCBaseGameLayer, GJBaseGameLayer) {
 
         if (d.tpsMismatch && !d.tpsWarned) {
             d.tpsWarned = true;
-            Notification::create(
-                fmt::format("TPS gry nie zgadza sie z FPS makra ({}). Ustaw TPS bypass = {}.",
-                    static_cast<int>(S.macro.fps), static_cast<int>(S.macro.fps)),
-                NotificationIcon::Warning
-            )->show();
+            int gameTps = static_cast<int>(std::round(S.macro.fps * d.measuredRatio));
+            int macroTps = static_cast<int>(std::round(S.macro.fps));
+            std::string msg = fmt::format(
+                "Gra liczy ~{} TPS, a makro zostalo nagrane w {}. Ustaw TPS bypass w Mega Hack na {} (1:1).",
+                gameTps, macroTps, macroTps);
+            if (d.hud) d.hud->setWarning(fmt::format("TPS gry {} != {}", gameTps, macroTps));
+            Notification::create(msg, NotificationIcon::Warning, 6.f)->show();
         }
     }
 };
 
 class $modify(FWCPlayLayer, PlayLayer) {
     bool init(GJGameLevel* level, bool dontCreateObjects) {
+        // WAZNE: PlayLayer::init wola w srodku setupHasCompleted -> resetLevel (nasz hak).
+        // Zanim to nastapi, mod musi byc "nieaktywny", inaczej hak dotknie
+        // wskaznikow z poprzedniego poziomu (zwolniona pamiec = crash).
+        auto& d = Driver::get();
+        d.raw = false;
+        d.hud = nullptr;
+        d.worldOverlay = nullptr;
+        d.resetState();
+
         if (!PlayLayer::init(level, dontCreateObjects)) return false;
+
+        // W edytorze (playtest) mod sie nie wlacza - poziom nie jest jeszcze kompletny
+        // i nie ma sensu odtwarzac makr na niezapisanym poziomie.
+        if (LevelEditorLayer::get()) return true;
 
         auto& S = ModSettings::get();
         S.loadFromSaved();
         S.isAnalysisScreenOpen = false;
 
-        auto& d = Driver::get();
-        d.raw = false;
-
         auto hud = CounterHUD::create();
+        if (!hud) return true;
         hud->setID("frame-window-hud");
         this->addChild(hud);
         d.hud = hud;
 
-        auto overlay = CCNode::create();
-        overlay->setID("frame-window-world-overlay");
-        overlay->setZOrder(999);
-        if (m_objectLayer) m_objectLayer->addChild(overlay);
-        d.worldOverlay = overlay;
+        if (m_objectLayer) {
+            if (auto overlay = OverlayNode::create()) {
+                overlay->setID("frame-window-world-overlay");
+                overlay->setZOrder(999);
+                m_objectLayer->addChild(overlay);
+                d.worldOverlay = overlay;
+            }
+        }
 
         if (S.macro.empty() && !S.macroPath.empty()) {
             std::string err;
@@ -1237,15 +1314,16 @@ class $modify(FWCPlayLayer, PlayLayer) {
         LevelCache::restore(this);
 
         d.resetMonitor();
+        d.resetState();
         hud->rebuildLayout(S.cbfEnabled);
-        d.onLevelReset(this);
+        hud->updateMacroStatus(0, S.macro.actions.size(), S.autoPlayMacro);
         return true;
     }
 
     void resetLevel() {
         PlayLayer::resetLevel();
         auto& d = Driver::get();
-        if (!d.raw) d.onLevelReset(this);
+        if (!d.raw && d.activeFor(this)) d.onLevelReset(this);
     }
 
     void onQuit() {
@@ -1889,6 +1967,10 @@ protected:
 
         if (!PlayLayer::get()) {
             Notification::create("Wejdz najpierw na poziom!", NotificationIcon::Warning)->show();
+            return false;
+        }
+        if (!Driver::get().active()) {
+            Notification::create("Mod nie dziala w edytorze - odpal poziom normalnie.", NotificationIcon::Warning)->show();
             return false;
         }
         if (S.macroPath.empty()) {
