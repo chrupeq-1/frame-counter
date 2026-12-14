@@ -1461,7 +1461,7 @@ class $modify(FWCBaseGameLayer, GJBaseGameLayer) {
     }
 
     // Wolane raz na KAZDY krok fizyki - tu podajemy inputy wg licznika klatek gry.
-    void processCommands(float dt) {
+    void processCommands(float dt, bool isHalfTick, bool isLastTick) {
         auto& d = Driver::get();
         auto pl = PlayLayer::get();
 
@@ -1475,7 +1475,7 @@ class $modify(FWCBaseGameLayer, GJBaseGameLayer) {
             }
         }
 
-        GJBaseGameLayer::processCommands(dt);
+        GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
     }
 };
 
