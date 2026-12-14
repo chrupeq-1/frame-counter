@@ -1,22 +1,20 @@
 // ============================================================================
-//  Frame Window Counter - przepisany od zera
+//  Frame Window Counter - wersja 4
 //
-//  Najwazniejsze zmiany wzgledem starej wersji:
-//   * Odtwarzanie i analiza sa sterowane LICZNIKIEM KLATEK GRY
-//     (m_gameState.m_currentProgress), a nie wlasnym zegarem. Dzieki temu
-//     input trafia dokladnie w ta klatke, w ktora zostal nagrany.
-//   * Kazdy krok fizyki jest weryfikowany (czy gra faktycznie zrobila 1 krok),
-//     wiec nie "gubi" ani nie dubluje klatek.
-//   * Wlasny parser GDR2 (Mega Hack) zgodny ze specyfikacja i ZWERYFIKOWANY na
-//     prawdziwym pliku .gdr2 - zero zgadywania, zero zewnetrznych bibliotek.
-//     Dodatkowo JSON (gdr1 / mhr.json) i TXT.
-//   * Zachowana kolejnosc inputow z pliku (stable sort po klatce) + obsluga
-//     przyciskow platformerowych (btn 1/2/3).
-//   * Analiza: kazda proba = pelna, deterministyczna symulacja od startu
-//     poziomu, z przesunieciem JEDNEJ akcji o N tickow. Okno = ilosc tickow
-//     w ktorych poziom nadal da sie przejsc. Analiza dziala w tle, w limicie
-//     czasu na klatke (UI sie nie zawiesza), z ETA.
-//   * Cache analizy jest powiazany z hashem pliku makra.
+//  Najwazniejsze zmiany:
+//   * Mod NIE krokuje juz gry sam. Gra dziala w swoim normalnym TPS, a inputy
+//     makra sa podawane w hooku GJBaseGameLayer::processCommands, czyli DOKLADNIE
+//     raz na kazdy krok fizyki. Klatka makra = m_gameState.m_currentProgress
+//     minus wartosc z poczatku poziomu. Zero zegarow, zero akumulatorow, zero
+//     "pomiaru TPS" - input trafia w ta klatke, w ktora zostal nagrany.
+//   * Smierc podczas makra: marker (X + numer klatki) w swiecie gry, linie w HUD
+//     z klatka, czasem, procentem i akcja, po ktorej gracz zginal.
+//   * Auto-ponawianie: gdy makro zginie, ostatni wykonany klik jest przesuwany
+//     o +1, -1, +2, -2, +3, -3 klatek (po 3 razy w kazda strone). Jesli zadne
+//     przesuniecie nie pomoze - akcja jest oznaczona jako niepowodzenie.
+//     Udane przesuniecia zostaja zapamietane na biezaca sesje.
+//   * Analiza okien klatek jest nadal deterministyczna (pelna symulacja od
+//     startu poziomu), ale tez korzysta z processCommands.
 // ============================================================================
 
 #include <Geode/Geode.hpp>
@@ -33,6 +31,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -74,6 +73,7 @@ public:
     bool autoPlayMacro = true;
     bool showWorldRings = true;
     bool playClickSounds = true;
+    bool autoRetry = true;
     std::string macroPath;
     enumKeyCodes toggleKey = KEY_Insert;
 
@@ -97,6 +97,7 @@ public:
         autoPlayMacro = mod->getSavedValue<bool>("auto-play", true);
         showWorldRings = mod->getSavedValue<bool>("show-rings", true);
         playClickSounds = mod->getSavedValue<bool>("play-sounds", true);
+        autoRetry = mod->getSavedValue<bool>("auto-retry", true);
         macroPath = mod->getSavedValue<std::string>("macro-path", "");
         toggleKey = static_cast<enumKeyCodes>(
             mod->getSavedValue<int>("toggle-key", static_cast<int>(KEY_Insert))
@@ -110,6 +111,7 @@ public:
         mod->setSavedValue("auto-play", autoPlayMacro);
         mod->setSavedValue("show-rings", showWorldRings);
         mod->setSavedValue("play-sounds", playClickSounds);
+        mod->setSavedValue("auto-retry", autoRetry);
         mod->setSavedValue("macro-path", macroPath);
         mod->setSavedValue("toggle-key", static_cast<int>(toggleKey));
     }
@@ -569,6 +571,10 @@ private:
     std::vector<CCLabelBMFont*> m_countLabels;
     std::vector<CCSprite*> m_glowSprites;
     CCLabelBMFont* m_macroStatusLabel = nullptr;
+    CCLabelBMFont* m_frameLabel = nullptr;
+    CCLabelBMFont* m_death1 = nullptr;
+    CCLabelBMFont* m_death2 = nullptr;
+    std::string m_deathText1, m_deathText2;
     int m_lastHighlightedIdx = -1;
     std::string m_warn;
 
@@ -642,6 +648,38 @@ public:
         m_macroStatusLabel->setScale(0.55f);
         m_macroStatusLabel->setColor({180, 180, 180});
         this->addChild(m_macroStatusLabel, 3);
+
+        m_frameLabel = CCLabelBMFont::create("Klatka: 0", "chatFont.fnt");
+        m_frameLabel->setAnchorPoint({1.f, 0.5f});
+        m_frameLabel->setPosition({0.f, bottomY - 13.f});
+        m_frameLabel->setScale(0.5f);
+        m_frameLabel->setColor({200, 200, 200});
+        this->addChild(m_frameLabel, 3);
+
+        m_death1 = CCLabelBMFont::create(m_deathText1.c_str(), "chatFont.fnt");
+        m_death1->setAnchorPoint({1.f, 0.5f});
+        m_death1->setPosition({0.f, bottomY - 27.f});
+        m_death1->setScale(0.5f);
+        m_death1->setColor({255, 110, 110});
+        this->addChild(m_death1, 3);
+
+        m_death2 = CCLabelBMFont::create(m_deathText2.c_str(), "chatFont.fnt");
+        m_death2->setAnchorPoint({1.f, 0.5f});
+        m_death2->setPosition({0.f, bottomY - 39.f});
+        m_death2->setScale(0.45f);
+        m_death2->setColor({255, 170, 150});
+        this->addChild(m_death2, 3);
+    }
+
+    void setFrame(int f) {
+        if (m_frameLabel) m_frameLabel->setString(fmt::format("Klatka: {}", f).c_str());
+    }
+
+    void setDeath(const std::string& l1, const std::string& l2) {
+        m_deathText1 = l1;
+        m_deathText2 = l2;
+        if (m_death1) m_death1->setString(l1.c_str());
+        if (m_death2) m_death2->setString(l2.c_str());
     }
 
     void updateMacroStatus(size_t executed, size_t total, bool active) {
@@ -779,7 +817,7 @@ static void spawnActionCircle(CCNode* parent, CCPoint pos, double w, bool cbf) {
 }
 
 // ============================================================================
-// 6. DRIVER - jedno miejsce, ktore krokuje fizyke i podaje inputy
+// 6. DRIVER - podaje inputy w processCommands (1 wywolanie = 1 krok fizyki)
 // ============================================================================
 
 class Driver {
@@ -787,19 +825,33 @@ public:
     CounterHUD* hud = nullptr;
     CCNode* worldOverlay = nullptr;
 
-    bool raw = false;          // true = wywolanie wewnetrzne, hook ma przepuscic do oryginalu
-    double acc = 0.0;          // akumulator czasu (sekundy) dla odtwarzania
-    bool needBase = true;      // pierwszy krok po resecie zeruje licznik klatek makra
-    int mf = 0;                // licznik klatek MAKRA (1 wywolanie kroku = 1 klatka makra)
+    bool raw = false;          // true = wywolanie wewnetrzne (analizator), hook update przepuszcza
+
+    // ---- lista odtwarzania (makro + przesuniecia z auto-ponawiania) ----
+    bool playValid = false;
+    std::vector<int> shifts;            // przesuniecie w klatkach, per ORYGINALNA akcja
+    std::vector<char> failedAction;     // akcje oznaczone jako niepowodzenie
+    std::vector<MacroAction> play;      // posortowane po klatce (z przesunieciami)
+    std::vector<size_t> playOrig;       // play[i] -> indeks w macro.actions
+
+    // ---- stan odtwarzania ----
+    bool needBase = true;      // po resecie: zapamietaj licznik gry jako klatke 0 makra
+    int base = 0;
     size_t cursor = 0;
     int lastRel = -1;
+    int maxExec = -1;          // najwyzszy ORYGINALNY indeks wykonanej akcji w tej probie
+    bool deathShown = false;
 
-    // pomiar TPS gry wzgledem FPS makra
-    int monN = 0;
-    long monSteps = 0;
-    double measuredRatio = 1.0;  // ile krokow gry przypada na 1 klatke makra
-    bool tpsMismatch = false;
-    bool tpsWarned = false;
+    // ---- auto-ponawianie ----
+    int retryIdx = -1;         // oryginalny indeks akcji, ktora wlasnie ponawiamy
+    int retryAttempt = 0;      // ile przesuniec juz sprobowano (0..6)
+
+    // ---- proba analizatora ----
+    bool trialMode = false;
+    const std::vector<MacroAction>* trialInputs = nullptr;
+    size_t trialCur = 0;
+    int trialBase = 0;
+    bool trialNeedBase = true;
 
     static Driver& get() {
         static Driver d;
@@ -817,41 +869,8 @@ public:
                (gl->m_player2 && gl->m_player2->m_isDead);
     }
 
-    void resetMonitor() {
-        monN = 0; monSteps = 0; measuredRatio = 1.0;
-        tpsMismatch = false; tpsWarned = false;
-    }
-
-    // Wylicza, czy gra liczy tyle samo krokow na sekunde co makro.
-    // ratio = kroki gry na 1 klatke makra (240 TPS gra vs 240 makro = 1.0,
-    // 480 vs 240 = 2.0). Liczone tylko z PIERWSZYCH prob (bez dopychania).
-    void evaluateTps() {
-        if (monN < 48) return;
-        measuredRatio = static_cast<double>(monSteps) / static_cast<double>(monN);
-        tpsMismatch = std::abs(measuredRatio - 1.0) > 0.10;
-    }
-
-    // Wykonuje jedna KLATKE MAKRA = 1/fps sekundy czasu gry. Gdy TPS gry == FPS
-    // makra, to dokladnie 1 krok fizyki. Wymaga raw == true.
-    static int stepOnce(GJBaseGameLayer* gl, double fps) {
-        auto& d = get();
-        float dt = static_cast<float>(1.0 / fps);
-        int before = progressOf(gl);
-        gl->update(dt);
-        int adv = progressOf(gl) - before;
-
-        d.monN++;
-        d.monSteps += adv;
-        if (d.monN >= 48 && (d.monN % 16) == 0) d.evaluateTps();
-
-        // zaokraglenia floatow potrafia dac 0 krokow - dopychamy minimalnym dt,
-        // ale TYLKO gdy TPS gry zgadza sie z makrem (inaczej znieksztalcilibysmy czas)
-        for (int tries = 0; adv == 0 && tries < 3 && !d.tpsMismatch; ++tries) {
-            gl->update(dt * 0.01f);
-            adv = progressOf(gl) - before;
-        }
-        return adv;
-    }
+    // zostawione dla zgodnosci (dawny pomiar TPS usuniety)
+    void resetMonitor() {}
 
     void releaseAll(GJBaseGameLayer* gl) {
         if (!gl) return;
@@ -861,20 +880,87 @@ public:
         }
     }
 
-    // Lekki reset stanu (bez dotykania gry) - bezpieczny nawet w init()
     void resetState() {
-        acc = 0.0;
         needBase = true;
-        mf = 0;
+        base = 0;
         cursor = 0;
         lastRel = -1;
+        maxExec = -1;
+        deathShown = false;
     }
 
-    // Mod dziala tylko w zwyklym PlayLayer z gotowym HUD (nie w edytorze).
-    // Wersja z argumentem sprawdza, ze HUD nalezy wlasnie do TEGO PlayLayer.
     bool active() const { return hud != nullptr; }
     bool activeFor(CCNode* layer) const { return hud != nullptr && layer && hud->getParent() == layer; }
 
+    // ------------------------------------------------------------------
+    // Lista odtwarzania
+    // ------------------------------------------------------------------
+    void invalidatePlay() {
+        playValid = false;
+        retryIdx = -1;
+        retryAttempt = 0;
+    }
+
+    void rebuildPlay() {
+        auto& A = ModSettings::get().macro.actions;
+        std::vector<size_t> order(A.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+
+        auto eff = [&](size_t i) {
+            int s = i < shifts.size() ? shifts[i] : 0;
+            return std::max(0, A[i].frame + s);
+        };
+        std::stable_sort(order.begin(), order.end(),
+            [&](size_t a, size_t b) { return eff(a) < eff(b); });
+
+        play.clear();
+        playOrig.clear();
+        play.reserve(A.size());
+        playOrig.reserve(A.size());
+        for (size_t i : order) {
+            MacroAction m = A[i];
+            m.frame = eff(i);
+            play.push_back(m);
+            playOrig.push_back(i);
+        }
+    }
+
+    void ensurePlay() {
+        auto& A = ModSettings::get().macro.actions;
+        if (playValid && shifts.size() == A.size() && play.size() == A.size()) return;
+        shifts.assign(A.size(), 0);
+        failedAction.assign(A.size(), 0);
+        retryIdx = -1;
+        retryAttempt = 0;
+        rebuildPlay();
+        playValid = true;
+    }
+
+    // Czy akcje idx mozna przesunac o off klatek, nie wchodzac na sasiednie
+    // akcje TEGO SAMEGO przycisku tego samego gracza.
+    bool validShift(size_t idx, int off) const {
+        auto& A = ModSettings::get().macro.actions;
+        const auto& a = A[idx];
+        int f = a.frame + off;
+        if (f < 0) return false;
+        for (size_t i = idx; i > 0; --i) {
+            if (A[i - 1].player2 == a.player2 && A[i - 1].button == a.button) {
+                if (f <= A[i - 1].frame + shifts[i - 1]) return false;
+                break;
+            }
+        }
+        for (size_t i = idx + 1; i < A.size(); ++i) {
+            if (A[i].player2 == a.player2 && A[i].button == a.button) {
+                if (f >= A[i].frame + shifts[i]) return false;
+                break;
+            }
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------------
+    // Zdarzenia
+    // ------------------------------------------------------------------
     void onLevelReset(GJBaseGameLayer* gl) {
         resetState();
         releaseAll(gl);
@@ -882,6 +968,7 @@ public:
         auto& S = ModSettings::get();
         if (hud) {
             hud->resetCounts();
+            hud->setFrame(0);
             hud->updateMacroStatus(0, S.macro.actions.size(), S.autoPlayMacro);
         }
         if (worldOverlay) worldOverlay->removeAllChildren();
@@ -895,30 +982,63 @@ public:
         }
     }
 
-    // Podaje wszystkie inputy makra z klatek <= rel.
-    void applyMacroInputs(GJBaseGameLayer* gl, int rel) {
+    // Wolane z hooka processCommands = dokladnie raz na krok fizyki gry.
+    void applyMacroInputs(GJBaseGameLayer* gl) {
+        ensurePlay();
         auto& S = ModSettings::get();
-        auto& A = S.macro.actions;
-        size_t cursorBefore = cursor;
+        int prog = progressOf(gl);
 
-        if (rel < lastRel) { // cofniecie (np. wczytanie checkpointu) - ustaw kursor ponownie
-            cursor = std::lower_bound(A.begin(), A.end(), rel,
-                [](const MacroAction& a, int f) { return a.frame < f; }) - A.begin();
+        auto lowerIdx = [&](int f) -> size_t {
+            return static_cast<size_t>(std::lower_bound(play.begin(), play.end(), f,
+                [](const MacroAction& a, int fr) { return a.frame < fr; }) - play.begin());
+        };
+
+        if (needBase) {
+            // zwykly start poziomu: licznik ~0 -> to klatka 0 makra.
+            // wczytany checkpoint (licznik duzy): liczymy od wartosci bezwzglednej.
+            base = (prog <= 2) ? prog : 0;
+            needBase = false;
+            cursor = 0;
+            lastRel = -1;
+            if (prog - base > 0) cursor = lowerIdx(prog - base);
         }
+
+        int rel = prog - base;
+        size_t before = cursor;
+
+        if (rel < lastRel) cursor = lowerIdx(rel); // cofniecie (checkpoint)
         lastRel = rel;
 
-        while (cursor < A.size() && A[cursor].frame <= rel) {
-            const auto& a = A[cursor];
+        while (cursor < play.size() && play[cursor].frame <= rel) {
+            const auto& a = play[cursor];
             gl->handleButton(a.down, a.button, !a.player2);
-            onActionPlayed(gl, cursor);
+            size_t o = playOrig[cursor];
+            maxExec = std::max(maxExec, static_cast<int>(o));
+            onActionPlayed(gl, o);
             ++cursor;
         }
-        if (hud && cursor != cursorBefore) hud->updateMacroStatus(cursor, A.size(), true);
+
+        if (hud) {
+            if (cursor != before) hud->updateMacroStatus(cursor, play.size(), true);
+            if ((rel & 3) == 0) hud->setFrame(rel);
+        }
     }
 
+    void applyTrialInputs(GJBaseGameLayer* gl) {
+        int prog = progressOf(gl);
+        if (trialNeedBase) { trialBase = prog; trialNeedBase = false; }
+        int rel = prog - trialBase;
+        while (trialInputs && trialCur < trialInputs->size() && (*trialInputs)[trialCur].frame <= rel) {
+            const auto& a = (*trialInputs)[trialCur];
+            gl->handleButton(a.down, a.button, !a.player2);
+            ++trialCur;
+        }
+    }
+
+    // idx = ORYGINALNY indeks akcji (zgodny z S.windows)
     void onActionPlayed(GJBaseGameLayer* gl, size_t idx) {
         auto& S = ModSettings::get();
-        if (!S.hasAnalysis()) return;
+        if (!S.hasAnalysis() || idx >= S.windows.size()) return;
         double w = S.windows[idx];
         if (!ModSettings::isValidWindow(w)) return;
 
@@ -927,6 +1047,128 @@ public:
         if (S.showWorldRings && worldOverlay && gl->m_player1) {
             spawnActionCircle(worldOverlay, gl->m_player1->getPosition(), w, S.cbfEnabled);
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Auto-ponawianie klika, na ktorym makro zginelo
+    // ------------------------------------------------------------------
+    std::string handleRetry() {
+        auto& S = ModSettings::get();
+        auto& A = S.macro.actions;
+        static constexpr int kOffsets[6] = {1, -1, 2, -2, 3, -3};
+
+        if (!S.autoRetry || maxExec < 0 || A.empty()) return "";
+        if (shifts.size() != A.size()) return "";
+        size_t dIdx = static_cast<size_t>(maxExec);
+        std::string prefix;
+
+        // trwajaca proba: czy klik juz przeszedl (zginelismy na pozniejszej akcji)?
+        if (retryIdx >= 0 && dIdx > static_cast<size_t>(retryIdx)) {
+            prefix = fmt::format("#{} OK ({:+} kl.) | ", retryIdx + 1, shifts[retryIdx]);
+            retryIdx = -1;
+            retryAttempt = 0;
+        }
+
+        if (retryIdx < 0) {
+            if (failedAction[dIdx]) {
+                return prefix + fmt::format("Akcja #{} (kl. {}): niepowodzenie (+-3 kl.)", dIdx + 1, A[dIdx].frame);
+            }
+            retryIdx = static_cast<int>(dIdx);
+            retryAttempt = 0;
+        }
+
+        // nastepne przesuniecie
+        while (retryAttempt < 6) {
+            int off = kOffsets[retryAttempt++];
+            if (validShift(static_cast<size_t>(retryIdx), off)) {
+                shifts[retryIdx] = off;
+                rebuildPlay();
+                return prefix + fmt::format("Ponawiam akcje #{}: proba {}/6 ({:+} kl.)", retryIdx + 1, retryAttempt, off);
+            }
+        }
+
+        // wyczerpane wszystkie 6 prob
+        int idx = retryIdx;
+        shifts[idx] = 0;
+        failedAction[idx] = 1;
+        rebuildPlay();
+        retryIdx = -1;
+        retryAttempt = 0;
+        return prefix + fmt::format("NIEPOWODZENIE: akcja #{} (kl. {}) nie przechodzi (+-3 kl.)", idx + 1, A[idx].frame);
+    }
+
+    void onDeath(PlayLayer* pl, PlayerObject* who) {
+        if (deathShown) return;
+        deathShown = true;
+
+        auto& S = ModSettings::get();
+        ensurePlay();
+
+        int frame = std::max(0, lastRel);
+        double sec = frame / S.macro.fps;
+        float pct = pl->getCurrentPercent();
+
+        std::string l1 = fmt::format("Smierc: klatka {} ({:.2f}s) | {:.1f}%", frame, sec, pct);
+
+        std::string info;
+        if (cursor > 0 && cursor <= play.size()) {
+            const auto& a = play[cursor - 1];
+            info = fmt::format("po akcji #{} (kl. {}, {} kl. wczesniej)", playOrig[cursor - 1] + 1, a.frame, frame - a.frame);
+        } else {
+            info = "przed pierwsza akcja makra";
+        }
+        if (cursor < play.size()) {
+            info += fmt::format(" | nastepna za {} kl.", play[cursor].frame - frame);
+        }
+
+        std::string retry = handleRetry();
+        std::string l2 = retry.empty() ? info : retry;
+
+        // marker w swiecie gry (zostaje do nastepnej smierci)
+        if (pl->m_objectLayer) {
+            if (auto old = pl->m_objectLayer->getChildByID("fwc-death-marker")) old->removeFromParent();
+
+            CCPoint pos = who ? who->getPosition() : CCPoint{0.f, 0.f};
+            auto node = CCNode::create();
+            node->setID("fwc-death-marker");
+            node->setPosition(pos);
+            node->setZOrder(1000);
+
+            auto dn = CCDrawNode::create();
+            ccColor4F red = {1.f, 0.2f, 0.2f, 1.f};
+            dn->drawSegment({-14.f, -14.f}, {14.f, 14.f}, 1.5f, red);
+            dn->drawSegment({-14.f, 14.f}, {14.f, -14.f}, 1.5f, red);
+            node->addChild(dn, 1);
+
+            auto lbl = CCLabelBMFont::create(fmt::format("kl. {}", frame).c_str(), "bigFont.fnt");
+            lbl->setScale(0.4f);
+            lbl->setPosition({0.f, 26.f});
+            lbl->setColor({255, 110, 110});
+            node->addChild(lbl, 2);
+
+            pl->m_objectLayer->addChild(node);
+        }
+
+        if (hud) hud->setDeath(l1, l2);
+        Notification::create(l1 + " | " + info, NotificationIcon::Warning, 3.f)->show();
+    }
+
+    void onComplete() {
+        if (!hud) return;
+        auto& S = ModSettings::get();
+        if (!S.autoRetry || shifts.empty()) return;
+
+        int patched = 0;
+        for (int s : shifts) if (s != 0) ++patched;
+
+        std::string l1 = "Makro przeszlo poziom!";
+        if (retryIdx >= 0) {
+            l1 = fmt::format("Makro przeszlo! Akcja #{} OK ({:+} kl.)", retryIdx + 1, shifts[retryIdx]);
+            retryIdx = -1;
+            retryAttempt = 0;
+        }
+        std::string l2 = fmt::format("Poprawione akcje (przesuniete): {}", patched);
+        hud->setDeath(l1, l2);
     }
 };
 
@@ -946,8 +1188,9 @@ inline OverlayNode::~OverlayNode() {
 //  Dla kazdej akcji k: przesuwamy ja o -1,-2,... i +1,+2,... tickow (reszta
 //  makra bez zmian) i sprawdzamy, czy gracz przezyje do "endF". Okno =
 //  (liczba dobrych przesuniec w obie strony + 1) tickow, przeliczone na 60 Hz.
-//  Kazda proba to pelna symulacja od startu poziomu, wiec jest deterministyczna.
-//  Praca idzie w kawalkach (budzet ms na klatke), wiec UI sie nie zawiesza.
+//  Kazda proba to pelna symulacja od startu poziomu, inputy podaje hook
+//  processCommands wg licznika klatek gry. Praca idzie w kawalkach (budzet ms
+//  na klatke), wiec UI sie nie zawiesza.
 // ============================================================================
 
 // Wycisza muzyke i efekty na czas analizy (kazdy resetLevel restartuje audio).
@@ -1004,7 +1247,6 @@ public:
         baseFailStreak = 0;
         anyBaseOk = false;
         trialRunning = false;
-        Driver::get().resetMonitor();
         t0 = std::chrono::steady_clock::now();
         if (!finished) setupAction(m);
     }
@@ -1019,13 +1261,6 @@ public:
             if (!runTrial(pl, m, std::max(0.5, budgetMs - used))) return; // nie skonczona - kontynuuj w nastepnej klatce
             onResult(trialOk, m);
 
-            if (Driver::get().tpsMismatch) {
-                failed = true;
-                int macroTps = static_cast<int>(std::round(m.fps));
-                int gameTps = static_cast<int>(std::round(m.fps * Driver::get().measuredRatio));
-                failMsg = fmt::format("Gra liczy ~{} TPS, makro {}. Ustaw TPS bypass w MH na {}.", gameTps, macroTps, macroTps);
-                return;
-            }
             if (msSince(start) >= budgetMs) return;
         }
     }
@@ -1047,8 +1282,7 @@ private:
 
     bool trialRunning = false, trialOk = false;
     std::vector<MacroAction> tIn;
-    size_t tCur = 0;
-    int tMf = 0, tEnd = 0, tWait = 0;
+    int tEnd = 0, tWait = 0, tCalls = 0;
 
     static double msSince(std::chrono::steady_clock::time_point s) {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s).count();
@@ -1095,9 +1329,8 @@ private:
         std::stable_sort(tIn.begin(), tIn.end(),
             [](const MacroAction& a, const MacroAction& b) { return a.frame < b.frame; });
 
-        tCur = 0;
-        tMf = 0;
         tWait = 0;
+        tCalls = 0;
         tEnd = endF;
         trialRunning = true;
         trialOk = false;
@@ -1107,6 +1340,13 @@ private:
         d.releaseAll(pl);
         pl->resetLevel();
         d.raw = false;
+
+        // inputy tej proby poda hook processCommands wg licznika klatek gry
+        d.trialInputs = &tIn;
+        d.trialCur = 0;
+        d.trialBase = 0;
+        d.trialNeedBase = true;
+        d.trialMode = true;
     }
 
     void startNextTrial(PlayLayer* pl, const Macro& m) {
@@ -1149,6 +1389,7 @@ private:
                     if (!anyBaseOk && baseFailStreak >= 3) {
                         failed = true;
                         failMsg = "Makro nie przechodzi poziomu (zly poziom, FPS/TPS, tryb gry lub desync).";
+                        trialRunning = false;
                         return;
                     }
                     nextAction(m);
@@ -1172,34 +1413,29 @@ private:
         auto start = std::chrono::steady_clock::now();
         d.raw = true;
 
+        const float dt = static_cast<float>(1.0 / m.fps);
         bool done = false;
         int iter = 0;
         while (!done) {
+            pl->update(dt); // inputy wstrzykuje processCommands (wg licznika klatek gry)
+
             if (!pl->m_started) {
-                pl->update(static_cast<float>(1.0 / m.fps)); // czekamy az gra wystartuje po resecie
-                if (++tWait > 4000) { trialOk = false; done = true; }
+                if (++tWait > 4000) { trialOk = false; done = true; } // gra nie wystartowala
             } else {
-                int rel = tMf;
+                ++tCalls;
+                int rel = d.trialNeedBase ? 0 : Driver::progressOf(pl) - d.trialBase;
 
-                while (tCur < tIn.size() && tIn[tCur].frame <= rel) {
-                    const auto& a = tIn[tCur];
-                    pl->handleButton(a.down, a.button, !a.player2);
-                    ++tCur;
-                }
-
-                Driver::stepOnce(pl, m.fps);
-                ++tMf;
-
-                if (d.tpsMismatch) { trialOk = false; done = true; }
-                else if (Driver::isDead(pl)) { trialOk = false; done = true; }
+                if (Driver::isDead(pl)) { trialOk = false; done = true; }
                 else if (pl->m_hasCompletedLevel) { trialOk = true; done = true; }
-                else if (tMf >= tEnd) { trialOk = true; done = true; }
+                else if (rel >= tEnd) { trialOk = true; done = true; }
+                else if (tCalls > (tEnd + 200) * 6) { trialOk = false; done = true; } // licznik stoi
             }
 
             if (!done && ((++iter & 31) == 0) && msSince(start) >= budgetMs) break;
         }
 
         d.raw = false;
+        if (done) d.trialMode = false;
         return done;
     }
 };
@@ -1218,52 +1454,28 @@ class $modify(FWCBaseGameLayer, GJBaseGameLayer) {
             return;
         }
 
-        auto& S = ModSettings::get();
-        if (S.isAnalysisScreenOpen) return; // w trakcie analizy gra stoi
+        if (ModSettings::get().isAnalysisScreenOpen) return; // w trakcie analizy gra stoi
 
-        bool dead = Driver::isDead(this);
-        if (dead || pl->m_hasCompletedLevel || !this->m_started) {
-            GJBaseGameLayer::update(dt);
-            return;
+        // Zwykla gra - zero wlasnego krokowania, gra liczy swoj normalny TPS.
+        GJBaseGameLayer::update(dt);
+    }
+
+    // Wolane raz na KAZDY krok fizyki - tu podajemy inputy wg licznika klatek gry.
+    void processCommands(float dt) {
+        auto& d = Driver::get();
+        auto pl = PlayLayer::get();
+
+        if (pl && static_cast<GJBaseGameLayer*>(pl) == this && d.activeFor(pl) && this->m_started) {
+            auto& S = ModSettings::get();
+            if (d.trialMode) {
+                d.applyTrialInputs(this);
+            } else if (!S.isAnalysisScreenOpen && S.autoPlayMacro && !S.macro.empty()
+                       && !Driver::isDead(this) && !pl->m_hasCompletedLevel) {
+                d.applyMacroInputs(this);
+            }
         }
 
-        if (!S.autoPlayMacro || S.macro.empty()) {
-            if (d.hud) d.hud->updateMacroStatus(0, S.macro.actions.size(), S.autoPlayMacro);
-            GJBaseGameLayer::update(dt);
-            return;
-        }
-
-        // ---- odtwarzanie makra: krok po kroku, sterowane licznikiem klatek ----
-        const double stepDt = 1.0 / S.macro.fps;
-        d.acc += std::min(static_cast<double>(dt), 0.1);
-
-        int guard = 0;
-        while (d.acc >= stepDt - 1e-9 && guard++ < 64) {
-            if (d.needBase) { d.mf = 0; d.needBase = false; }
-
-            // inputy wg licznika klatek MAKRA - nie zalezy od TPS ustawionego w grze
-            d.applyMacroInputs(this, d.mf);
-
-            d.raw = true;
-            Driver::stepOnce(this, S.macro.fps);
-            d.raw = false;
-            d.mf++;
-
-            d.acc -= stepDt;
-
-            if (Driver::isDead(this) || pl->m_hasCompletedLevel) break;
-        }
-
-        if (d.tpsMismatch && !d.tpsWarned) {
-            d.tpsWarned = true;
-            int gameTps = static_cast<int>(std::round(S.macro.fps * d.measuredRatio));
-            int macroTps = static_cast<int>(std::round(S.macro.fps));
-            std::string msg = fmt::format(
-                "Gra liczy ~{} TPS, a makro zostalo nagrane w {}. Ustaw TPS bypass w Mega Hack na {} (1:1).",
-                gameTps, macroTps, macroTps);
-            if (d.hud) d.hud->setWarning(fmt::format("TPS gry {} != {}", gameTps, macroTps));
-            Notification::create(msg, NotificationIcon::Warning, 6.f)->show();
-        }
+        GJBaseGameLayer::processCommands(dt);
     }
 };
 
@@ -1274,9 +1486,11 @@ class $modify(FWCPlayLayer, PlayLayer) {
         // wskaznikow z poprzedniego poziomu (zwolniona pamiec = crash).
         auto& d = Driver::get();
         d.raw = false;
+        d.trialMode = false;
         d.hud = nullptr;
         d.worldOverlay = nullptr;
         d.resetState();
+        d.invalidatePlay();
 
         if (!PlayLayer::init(level, dontCreateObjects)) return false;
 
@@ -1313,7 +1527,7 @@ class $modify(FWCPlayLayer, PlayLayer) {
         }
         LevelCache::restore(this);
 
-        d.resetMonitor();
+        d.invalidatePlay();
         d.resetState();
         hud->rebuildLayout(S.cbfEnabled);
         hud->updateMacroStatus(0, S.macro.actions.size(), S.autoPlayMacro);
@@ -1326,11 +1540,34 @@ class $modify(FWCPlayLayer, PlayLayer) {
         if (!d.raw && d.activeFor(this)) d.onLevelReset(this);
     }
 
+    void destroyPlayer(PlayerObject* player, GameObject* obj) {
+        PlayLayer::destroyPlayer(player, obj);
+
+        auto& d = Driver::get();
+        auto& S = ModSettings::get();
+        if (d.raw || d.trialMode || !d.activeFor(this) || S.isAnalysisScreenOpen) return;
+        if (!S.autoPlayMacro || S.macro.empty()) return;
+        if (!player || !player->m_isDead) return; // np. noclip - gracz tak naprawde nie zginal
+
+        d.onDeath(this, player);
+    }
+
+    void levelComplete() {
+        PlayLayer::levelComplete();
+
+        auto& d = Driver::get();
+        auto& S = ModSettings::get();
+        if (d.raw || d.trialMode || !d.activeFor(this) || S.isAnalysisScreenOpen) return;
+        if (!S.autoPlayMacro || S.macro.empty()) return;
+        d.onComplete();
+    }
+
     void onQuit() {
         auto& d = Driver::get();
         d.hud = nullptr;
         d.worldOverlay = nullptr;
         d.raw = false;
+        d.trialMode = false;
         PlayLayer::onQuit();
     }
 };
@@ -1371,6 +1608,7 @@ public:
         AudioMute::get().restore();
         ModSettings::get().isAnalysisScreenOpen = false;
         Driver::get().raw = false;
+        Driver::get().trialMode = false;
     }
 
     void registerWithTouchDispatcher() override {
@@ -1492,6 +1730,7 @@ public:
 
     void finishUI(bool ok, const std::string& msg) {
         AudioMute::get().restore();
+        Driver::get().trialMode = false;
         m_isFinished = true;
         m_abortBtn->setVisible(false);
         m_exitBtn->setVisible(true);
@@ -1538,6 +1777,7 @@ public:
         if (!pl) {
             m_aborted = true;
             ModSettings::get().isAnalysisScreenOpen = false;
+            Driver::get().trialMode = false;
             this->removeFromParent();
             return;
         }
@@ -1640,6 +1880,7 @@ public:
         auto& S = ModSettings::get();
         S.isAnalysisScreenOpen = false;
         Driver::get().raw = false;
+        Driver::get().trialMode = false;
 
         auto pl = PlayLayer::get();
         if (replay) { S.autoPlayMacro = true; S.save(); }
@@ -1673,6 +1914,7 @@ private:
     CCMenuItemToggler* m_autoPlayToggle = nullptr;
     CCMenuItemToggler* m_ringsToggle = nullptr;
     CCMenuItemToggler* m_soundToggle = nullptr;
+    CCMenuItemToggler* m_retryToggle = nullptr;
     bool m_listeningForKey = false;
 
 public:
@@ -1685,7 +1927,7 @@ public:
 
 protected:
     bool init() override {
-        if (!Popup::init(435.f, 315.f)) return false;
+        if (!Popup::init(435.f, 355.f)) return false;
 
         PlatformToolbox::showCursor();
         this->setTitle("Frame Window Counter");
@@ -1741,11 +1983,12 @@ protected:
         addToggle(m_autoPlayToggle, menu_selector(ModPopup::onToggleAutoPlay), S.autoPlayMacro, 143.f, "Odtwarzaj makro automatycznie w grze");
         addToggle(m_ringsToggle, menu_selector(ModPopup::onToggleRings), S.showWorldRings, 170.f, "Pokazuj koleczka przy klikach i puszczeniach");
         addToggle(m_soundToggle, menu_selector(ModPopup::onToggleSounds), S.playClickSounds, 197.f, "Dzwieki przy kolkach framow");
+        addToggle(m_retryToggle, menu_selector(ModPopup::onToggleRetry), S.autoRetry, 224.f, "Auto-ponawianie klika po smierci (+-3 klatki)");
 
-        auto tpsHint = CCLabelBMFont::create("Wazne: TPS gry (bypass) musi rownac sie FPS makra!", "chatFont.fnt");
-        tpsHint->setScale(0.50f);
+        auto tpsHint = CCLabelBMFont::create("1 klatka makra = 1 krok fizyki gry (TPS gry = FPS makra, domyslnie 240)", "chatFont.fnt");
+        tpsHint->setScale(0.46f);
         tpsHint->setColor({255, 225, 110});
-        tpsHint->setPosition({cx, winSize.height - 222.f});
+        tpsHint->setPosition({cx, winSize.height - 249.f});
         m_mainLayer->addChild(tpsHint);
 
         m_cacheInfoLabel = CCLabelBMFont::create("", "goldFont.fnt");
@@ -1845,7 +2088,7 @@ protected:
         S.macro = std::move(m);
         S.macroFPS = S.macro.fps;
         S.windows.clear();
-        Driver::get().resetMonitor();
+        Driver::get().invalidatePlay(); // nowe makro = zerujemy przesuniecia z auto-ponawiania
         LevelCache::restore(PlayLayer::get());
         m_fpsInput->setString(fmt::format("{}", static_cast<int>(std::round(S.macro.fps))));
         Driver::get().refreshHud();
@@ -1933,6 +2176,12 @@ protected:
     void onToggleSounds(CCObject*) {
         auto& S = ModSettings::get();
         S.playClickSounds = !m_soundToggle->isToggled();
+        S.save();
+    }
+
+    void onToggleRetry(CCObject*) {
+        auto& S = ModSettings::get();
+        S.autoRetry = !m_retryToggle->isToggled();
         S.save();
     }
 
