@@ -964,24 +964,19 @@ public:
         return d;
     }
 
-    static uint64_t progressOf(GJBaseGameLayer* gl) {
-        return static_cast<uint64_t>(gl->m_gameState.m_currentProgress);
-    }
-
     static bool isDead(GJBaseGameLayer* gl) {
         return (gl->m_player1 && gl->m_player1->m_isDead) ||
                (gl->m_player2 && gl->m_player2->m_isDead);
     }
 
-    // Jeden krok symulacji w stalej rozdzielczosci 1/TPS.
-    // Zwracamy przyrost progress tylko jako diagnostyke; nie jest to zegar makra.
+    // Jeden krok osi czasu makra. Nie wolno oceniac kroku po m_currentProgress:
+    // procent poziomu jest zaokraglany/aktualizowany rzadziej niz kazdy tick,
+    // wiec przez wiele poprawnych klatek jego wartosc pozostaje taka sama.
+    // Sukces oznacza, ze przekazalismy silnikowi poprawny dt i wywolalismy update.
     static int64_t stepOnce(GJBaseGameLayer* gl, double fps) {
         if (!gl || !std::isfinite(fps) || fps < 1.0 || fps > 20000.0) return -1;
-        uint64_t before = progressOf(gl);
         gl->update(static_cast<float>(1.0 / fps));
-        uint64_t after = progressOf(gl);
-        if (after < before) return -1;
-        return static_cast<int64_t>(after - before);
+        return 1;
     }
 
     void releaseAll(GJBaseGameLayer* gl) {
@@ -1029,10 +1024,58 @@ public:
         }
     }
 
+    void markDeath(GJBaseGameLayer* gl, uint64_t frame) {
+        if (!gl || !worldOverlay) return;
+
+        auto addMarker = [&](CCPoint pos, const char* playerName) {
+            auto marker = CCNode::create();
+            marker->setPosition(pos);
+            marker->setZOrder(10000);
+
+            constexpr int segments = 32;
+            constexpr float radius = 10.f;
+            constexpr float pi = 3.14159265358979323846f;
+            CCPoint verts[segments];
+            for (int i = 0; i < segments; ++i) {
+                float angle = (2.f * pi * i) / segments;
+                verts[i] = ccp(std::cos(angle) * radius, std::sin(angle) * radius);
+            }
+
+            auto draw = CCDrawNode::create();
+            ccColor4F transparent = {0.f, 0.f, 0.f, 0.f};
+            ccColor4F red = {1.f, 0.12f, 0.12f, 1.f};
+            draw->drawPolygon(verts, segments, transparent, 3.5f, red);
+
+            // Wyrazny krzyzyk w srodku znacznika.
+            CCPoint crossA[4] = {ccp(-2.f, -8.f), ccp(2.f, -8.f), ccp(2.f, 8.f), ccp(-2.f, 8.f)};
+            CCPoint crossB[4] = {ccp(-8.f, -2.f), ccp(8.f, -2.f), ccp(8.f, 2.f), ccp(-8.f, 2.f)};
+            draw->drawPolygon(crossA, 4, red, 0.f, red);
+            draw->drawPolygon(crossB, 4, red, 0.f, red);
+            marker->addChild(draw);
+
+            auto label = CCLabelBMFont::create(
+                fmt::format("SMIERC {} | frame {}", playerName, frame).c_str(),
+                "bigFont.fnt"
+            );
+            label->setAnchorPoint({0.f, 0.5f});
+            label->setPosition({14.f, 12.f});
+            label->setScale(0.42f);
+            label->setColor({255, 75, 75});
+            marker->addChild(label, 2);
+            worldOverlay->addChild(marker);
+        };
+
+        if (gl->m_player1 && gl->m_player1->m_isDead)
+            addMarker(gl->m_player1->getPosition(), "P1");
+        if (gl->m_player2 && gl->m_player2->m_isDead)
+            addMarker(gl->m_player2->getPosition(), "P2");
+    }
+
     void failPlayback(GJBaseGameLayer* gl, const std::string& reason) {
         if (playbackFailed) return;
         playbackFailed = true;
         playbackError = reason;
+        if (gl && isDead(gl)) markDeath(gl, playbackFrame);
         releaseAll(gl);
         playbackInputLock = false;
         ModSettings::get().autoPlayMacro = false;
@@ -1372,6 +1415,7 @@ private:
                         done = true;
                     } else if (Driver::isDead(pl)) {
                         trialOk = false;
+                        d.markDeath(pl, trialFrame);
                         done = true;
                     } else if (pl->m_hasCompletedLevel) {
                         trialOk = true;
