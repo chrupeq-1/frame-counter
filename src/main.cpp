@@ -21,9 +21,13 @@
 #include <Geode/utils/file.hpp>
 #include <fmt/format.h>
 
-// Ustaw na 0, jesli projekt nie dolacza biblioteki GDR.
+// Obsluga binarnych plikow .gdr jest opcjonalna i wymaga osobnej
+// zaleznosci GDR dolaczonej do projektu (naglowek <gdr/gdr.hpp>).
+// Domyslnie wylaczona, aby projekt Geode kompilowal sie bez tej biblioteki.
+// Pliki Mega Hack .mhr.json oraz pozostale obslugiwane JSON/TXT nadal dzialaja.
+// Aby wlaczyc binarne .gdr, dolacz biblioteke GDR w CMake i ustaw FWC_USE_GDR=1.
 #ifndef FWC_USE_GDR
-#define FWC_USE_GDR 1
+#define FWC_USE_GDR 0
 #endif
 
 #if FWC_USE_GDR
