@@ -12,14 +12,16 @@
 //     Dodatkowo JSON (gdr1 / mhr.json) i TXT.
 //   * Zachowana kolejnosc inputow z pliku (stable sort po klatce) + obsluga
 //     przyciskow platformerowych (btn 1/2/3).
-//   * Analiza sub-tickowa (dokladnosc 0.25 frame = 1/960s = ~1.04ms):
-//     kazda proba = pelna symulacja od startu poziomu z przesunieciem JEDNEJ
-//     akcji o N cwierc-klatek (0.25, 0.50, 0.75, 1.00...). Release jest
-//     analizowany tylko dla wave, ship, robot oraz kazdego dash orba.
-//   * Tryb CBF: przelicza okno czasowe w ms na 240Hz frame'y wg skali Syzzi'ego
-//     oraz wylicza srednia trudnosc (sredni czas w ms na click -> wynik w frame
-//     zaokraglony do czesci setnych).
-//   * Cache analizy jest powiazany z hashem pliku makra.
+//   * Analiza sub-tickowa (dokladnosc 0.05 frame = 1/4800s = ~0.21ms):
+//     wyszukiwanie binarne co 0.05 frame'a dla kazdego klikniecia (np. 0.05,
+//     0.25, 1.55 frame). Release jest analizowany tylko dla wave, ship, robot
+//     oraz kazdego dash orba.
+//   * Tryb CBF: kazdy klik ma dokladnosc 0.05 frame'a, a srednia trudnosc
+//     poziomu jest wyliczana ze sredniego czasu w ms na click (zaokraglona do
+//     czesci setnych).
+//   * Znaczniki frame'ow w swiecie maja ciemne tlo, wyrazny obrys i NIE
+//     znikaja po czasie ani po przejsciu poziomu (czyszcza sie dopiero przy
+//     resecie poziomu).
 // ============================================================================
 
 #include <Geode/Geode.hpp>
@@ -82,7 +84,7 @@ public:
     enumKeyCodes toggleKey = KEY_Insert;
 
     Macro macro;
-    std::vector<double> windows;       // w jednostkach 240Hz frame (krok 0.25f); <0 = brak analizy
+    std::vector<double> windows;       // w jednostkach 240Hz frame (krok 0.05f); <0 = brak analizy
     bool isAnalysisScreenOpen = false;
 
     static ModSettings& get() {
@@ -150,12 +152,16 @@ public:
         return std::round(val * 100.0) / 100.0;
     }
 
-    // windows[] przechowuje okno w jednostkach 240Hz frame (z krokiem 0.25 frame)
+    static double roundToTwentieths(double val) {
+        return std::round(val * 20.0) / 20.0;
+    }
+
+    // windows[] przechowuje okno w jednostkach 240Hz frame (z krokiem 0.05 frame)
     static double frames240ToMs(double frames240) {
         return frames240 * (1000.0 / 240.0);
     }
 
-    // Przeliczenie czasu w ms na 240Hz frame'y CBF zgodnie z wytycznymi ze zdjecia:
+    // Przeliczenie sredniego czasu w ms na 240Hz frame'y CBF zgodnie ze skala Syzzi'ego:
     //  0.0 -  4.2 ms ( 1/240s) -> 0 - 1 Frames
     //  4.2 -  8.3 ms ( 2/240s) -> 1 - 2 Frames
     //  8.3 - 12.5 ms ( 3/240s) -> 2 - 3 Frames
@@ -194,9 +200,11 @@ public:
         return 12.0 + (ms - kScale[n - 1].ms) / kTick240;
     }
 
+    // W trybie CBF kazdy klik jest wyswietlany z dokladnoscia do 0.05 frame'a
+    // (np. 0.05, 0.25, 1.55 frame), a bez CBF jako calkowita liczba klatek.
     static double windowToDisplayValue(double wFrames240, bool cbf) {
         if (!cbf) return std::max(1.0, std::round(wFrames240));
-        return roundToHundredths(msToCbfFrames(frames240ToMs(wFrames240)));
+        return std::max(0.05, roundToTwentieths(wFrames240));
     }
 
     static bool isValidWindow(double wFrames240) {
@@ -227,9 +235,9 @@ public:
     static int matchTierIndex(double w, bool cbf) {
         auto tiers = cbf ? getCBFTiers() : getNonCBFTiers();
         double val = windowToDisplayValue(w, cbf);
-        if (val > 12.0 || val <= 0.0) return -1;
+        if (val > 12.0001 || val <= 0.0) return -1;
         for (int i = 0; i < static_cast<int>(tiers.size()); ++i) {
-            if (val >= tiers[i].minInclusive && val <= tiers[i].maxInclusive) return i;
+            if (val >= tiers[i].minInclusive - 1e-6 && val <= tiers[i].maxInclusive + 1e-6) return i;
         }
         return -1;
     }
@@ -570,7 +578,7 @@ public:
     }
 
     static std::string filePath() {
-        return (Mod::get()->getSaveDir() / "fwc_cache_v8.json").string();
+        return (Mod::get()->getSaveDir() / "fwc_cache_v9.json").string();
     }
 
     static matjson::Value loadRoot() {
@@ -644,7 +652,7 @@ public:
 };
 
 // ============================================================================
-// 4. HUD (tabela po prawej stronie + trudnosc CBF)
+// 4. HUD (tabela po prawej stronie + trudnosc CBF + czytelne tlo)
 // ============================================================================
 
 class CounterHUD : public CCNode {
@@ -725,8 +733,14 @@ public:
         m_counts.assign(m_tiers.size(), 0);
         m_lastHighlightedIdx = -1;
 
-        float rowSpacing = cbfMode ? 17.5f : 21.0f;
-        float fontScale = cbfMode ? 0.44f : 0.50f;
+        float rowSpacing = cbfMode ? 18.0f : 21.5f;
+        float fontScale = cbfMode ? 0.48f : 0.54f;
+
+        float panelW = cbfMode ? 132.f : 112.f;
+        float panelH = static_cast<float>(m_tiers.size()) * rowSpacing + (cbfMode ? 36.f : 22.f);
+        auto bg = CCLayerColor::create({0, 0, 0, 145}, panelW, panelH);
+        bg->setPosition({-panelW + 6.f, -panelH + 10.f});
+        this->addChild(bg, 0);
 
         for (size_t i = 0; i < m_tiers.size(); ++i) {
             float y = -static_cast<float>(i) * rowSpacing;
@@ -734,7 +748,7 @@ public:
 
             auto nameLbl = CCLabelBMFont::create(fmt::format("{}:", tier.label).c_str(), "bigFont.fnt");
             nameLbl->setAnchorPoint({1.f, 0.5f});
-            nameLbl->setPosition({-28.f, y});
+            nameLbl->setPosition({-30.f, y});
             nameLbl->setScale(fontScale);
             nameLbl->setColor(tier.color);
             this->addChild(nameLbl, 2);
@@ -742,15 +756,15 @@ public:
             auto glow = CCSprite::createWithSpriteFrameName("shine.png");
             if (!glow) glow = CCSprite::createWithSpriteFrameName("particle_00_001.png");
             if (glow) {
-                glow->setPosition({-11.f, y});
-                glow->setScale(0.75f);
+                glow->setPosition({-12.f, y});
+                glow->setScale(0.80f);
                 glow->setOpacity(0);
                 glow->setBlendFunc({GL_SRC_ALPHA, GL_ONE});
                 this->addChild(glow, 1);
             }
 
             auto countLbl = CCLabelBMFont::create("0", "bigFont.fnt");
-            countLbl->setPosition({-11.f, y});
+            countLbl->setPosition({-12.f, y});
             countLbl->setScale(fontScale);
             countLbl->setColor(tier.color);
             this->addChild(countLbl, 3);
@@ -763,14 +777,14 @@ public:
         m_macroStatusLabel = CCLabelBMFont::create("Makro: BRAK", "chatFont.fnt");
         m_macroStatusLabel->setAnchorPoint({1.f, 0.5f});
         m_macroStatusLabel->setPosition({0.f, bottomY});
-        m_macroStatusLabel->setScale(0.55f);
-        m_macroStatusLabel->setColor({180, 180, 180});
+        m_macroStatusLabel->setScale(0.58f);
+        m_macroStatusLabel->setColor({210, 210, 210});
         this->addChild(m_macroStatusLabel, 3);
 
         m_cbfDiffLabel = CCLabelBMFont::create("", "chatFont.fnt");
         m_cbfDiffLabel->setAnchorPoint({1.f, 0.5f});
-        m_cbfDiffLabel->setPosition({0.f, bottomY - 14.f});
-        m_cbfDiffLabel->setScale(0.54f);
+        m_cbfDiffLabel->setPosition({0.f, bottomY - 15.f});
+        m_cbfDiffLabel->setScale(0.58f);
         m_cbfDiffLabel->setVisible(false);
         this->addChild(m_cbfDiffLabel, 3);
 
@@ -782,7 +796,7 @@ public:
         if (!m_macroStatusLabel) return;
         if (total == 0) {
             m_macroStatusLabel->setString("Makro: BRAK (INS)");
-            m_macroStatusLabel->setColor({180, 180, 180});
+            m_macroStatusLabel->setColor({210, 210, 210});
         } else if (!active) {
             m_macroStatusLabel->setString(fmt::format("Makro: PAUZA ({})", total).c_str());
             m_macroStatusLabel->setColor({255, 210, 100});
@@ -820,7 +834,7 @@ public:
             if (m_glowSprites[prev]) { m_glowSprites[prev]->stopAllActions(); m_glowSprites[prev]->setOpacity(0); }
         }
 
-        float baseScale = m_currentCBF ? 0.44f : 0.50f;
+        float baseScale = m_currentCBF ? 0.48f : 0.54f;
         m_countLabels[idx]->stopAllActions();
         m_countLabels[idx]->setColor({245, 255, 245});
         m_countLabels[idx]->setScale(baseScale * 1.28f);
@@ -828,9 +842,9 @@ public:
 
         if (m_glowSprites[idx]) {
             m_glowSprites[idx]->stopAllActions();
-            m_glowSprites[idx]->setOpacity(195);
-            m_glowSprites[idx]->setScale(0.85f);
-            m_glowSprites[idx]->runAction(CCScaleTo::create(0.25f, 0.72f));
+            m_glowSprites[idx]->setOpacity(210);
+            m_glowSprites[idx]->setScale(0.90f);
+            m_glowSprites[idx]->runAction(CCScaleTo::create(0.25f, 0.76f));
         }
         m_lastHighlightedIdx = idx;
     }
@@ -863,7 +877,7 @@ public:
 };
 
 // ============================================================================
-// 5. EFEKTY (dzwiek + kolko)
+// 5. EFEKTY (dzwiek + wyrazne, trwale znaczniki frame'ow w swiecie)
 // ============================================================================
 
 static void playClickSound(double w, bool cbf) {
@@ -886,40 +900,70 @@ static void spawnActionCircle(CCNode* parent, CCPoint pos, double w, bool cbf) {
     container->setZOrder(500);
 
     constexpr int segments = 48;
-    constexpr float radius = 7.5f;
+    constexpr float radius = 9.0f;
+    constexpr float dotRadius = 2.4f;
     constexpr float pi = 3.14159265358979323846f;
 
     CCPoint verts[segments];
+    CCPoint dotVerts[16];
     for (int i = 0; i < segments; ++i) {
         float angle = (2.f * pi * i) / segments;
         verts[i] = ccp(std::cos(angle) * radius, std::sin(angle) * radius);
+    }
+    for (int i = 0; i < 16; ++i) {
+        float angle = (2.f * pi * i) / 16;
+        dotVerts[i] = ccp(std::cos(angle) * dotRadius, std::sin(angle) * dotRadius);
     }
 
     auto drawNode = CCDrawNode::create();
     ccColor4F transparent = {0.f, 0.f, 0.f, 0.f};
     ccColor4F black = {0.f, 0.f, 0.f, 1.f};
     ccColor4F inner = {color.r / 255.f, color.g / 255.f, color.b / 255.f, 1.f};
-    drawNode->drawPolygon(verts, segments, transparent, 2.0f, black);
-    drawNode->drawPolygon(verts, segments, transparent, 1.1f, inner);
-    container->addChild(drawNode, 1);
+    ccColor4F pillBg = {0.04f, 0.05f, 0.08f, 0.85f};
+    ccColor4F pillBorder = {color.r / 255.f, color.g / 255.f, color.b / 255.f, 0.90f};
+
+    // Wyrazny pierscien + kropka dokladnego miejsca klikniecia
+    drawNode->drawPolygon(verts, segments, transparent, 3.0f, black);
+    drawNode->drawPolygon(verts, segments, transparent, 1.7f, inner);
+    drawNode->drawPolygon(dotVerts, 16, inner, 0.9f, black);
 
     double dispVal = ModSettings::windowToDisplayValue(w, cbf);
     std::string text = cbf ? fmt::format("{:.2f}", dispVal)
                            : fmt::format("{}", static_cast<int>(std::max(1.0, std::round(dispVal))));
+
+    float scale = 0.50f;
     auto label = CCLabelBMFont::create(text.c_str(), "bigFont.fnt");
     label->setAnchorPoint({1.f, 0.5f});
-    label->setPosition({-12.f, 0.f});
-    label->setScale(0.36f);
+    label->setPosition({-15.f, 0.f});
+    label->setScale(scale);
     label->setColor(color);
-    container->addChild(label, 2);
 
+    // Ciemna plakietka pod tekstem, zeby cyfry byly idealnie czytelne na kazdym tle
+    float textW = label->getContentSize().width * scale;
+    float textH = label->getContentSize().height * scale;
+    float padX = 4.5f;
+    float padY = 2.5f;
+    CCPoint boxVerts[4] = {
+        ccp(-15.f - textW - padX, -textH * 0.5f - padY),
+        ccp(-15.f + padX,         -textH * 0.5f - padY),
+        ccp(-15.f + padX,          textH * 0.5f + padY),
+        ccp(-15.f - textW - padX,  textH * 0.5f + padY)
+    };
+    drawNode->drawPolygon(boxVerts, 4, pillBg, 0.9f, pillBorder);
+    container->addChild(drawNode, 1);
+
+    // Czarny cien pod tekstem dla maksymalnego kontrastu
+    auto shadow = CCLabelBMFont::create(text.c_str(), "bigFont.fnt");
+    shadow->setAnchorPoint({1.f, 0.5f});
+    shadow->setPosition({-13.8f, -1.1f});
+    shadow->setScale(scale);
+    shadow->setColor({0, 0, 0});
+    container->addChild(shadow, 2);
+    container->addChild(label, 3);
+
+    // Znacznik zostaje na ekranie az do resetu/wyjscia z poziomu (nie znika po przejsciu)
     container->setScale(0.75f);
-    container->runAction(CCSequence::create(
-        CCEaseBackOut::create(CCScaleTo::create(0.12f, 1.0f)),
-        CCDelayTime::create(2.0f),
-        CCCallFunc::create(container, callfunc_selector(CCNode::removeFromParent)),
-        nullptr
-    ));
+    container->runAction(CCEaseBackOut::create(CCScaleTo::create(0.12f, 1.0f)));
     parent->addChild(container);
 }
 
@@ -1306,7 +1350,7 @@ inline OverlayNode::~OverlayNode() {
 }
 
 // ============================================================================
-// 7. ANALIZATOR OKIEN KLATEK (dokladnosc 0.25 frame = 1 cwierc-klatka 240Hz)
+// 7. ANALIZATOR OKIEN KLATEK (dokladnosc 0.05 frame = 1/20 klatki 240Hz)
 // ============================================================================
 
 class AudioMute {
@@ -1338,9 +1382,9 @@ public:
 
 class Analyzer {
 public:
-    enum class Phase { Base, Early, Late };
+    enum class Phase { Base, EarlyCoarse, EarlyFine, LateCoarse, LateFine };
 
-    static constexpr int kSubDiv = 4;        // 1/4 frame'a = 0.25 frame
+    static constexpr int kSubDiv = 20;       // 1/20 frame'a = 0.05 frame
     static constexpr double kSimFps = 240.0; // natywny zegar fizyki GD 2.2
 
     std::vector<double> windows;
@@ -1402,7 +1446,7 @@ public:
 private:
     struct SimEvent {
         int tick240 = 0;    // pelny tick 240Hz
-        int subQf = 0;      // 0..3 -> 0.00, 0.25, 0.50, 0.75 klatki
+        int subStep = 0;    // 0..19 -> 0.00, 0.05, 0.10, ..., 0.95 klatki
         size_t origIdx = 0;
         int button = 1;
         bool down = true;
@@ -1410,9 +1454,12 @@ private:
     };
 
     Phase phase = Phase::Base;
-    int earlyQf = 0, lateQf = 0;
-    int64_t lowQf = 0, highQf = INT64_MAX;
-    int capTotalQf = 48; // 12.00 frame * 4 = 48 cwierc-klatek
+    int earlySub = 0, lateSub = 0;
+    int maxEarlySub = 0, maxLateSub = 0;
+    int searchPass = 0, searchLo = 0, searchHi = 0, searchCand = 0;
+
+    int64_t lowSub = 0, highSub = INT64_MAX;
+    int capTotalSub = 240; // 12.00 frame * 20 = 240 krokow po 0.05f
     int endTick = 0;
     int baseFailStreak = 0;
     bool anyBaseOk = false;
@@ -1420,6 +1467,7 @@ private:
     bool trialRunning = false, trialOk = false, tSkipped = false;
     bool tWasDashing[2] = {false, false};
     CCPoint pPosHist[2][3] = {};
+    double pVelHist[2][3] = {};
     int pHistCount[2] = {0, 0};
 
     std::vector<SimEvent> tEvents;
@@ -1430,10 +1478,10 @@ private:
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s).count();
     }
 
-    static int64_t actionToQuarterFrames(const MacroAction& a, double macroFps) {
+    static int64_t actionToSubSteps(const MacroAction& a, double macroFps) {
         double safeFps = macroFps > 0.0 ? macroFps : kSimFps;
-        double qf = (static_cast<double>(a.frame) / safeFps) * (kSimFps * kSubDiv);
-        return static_cast<int64_t>(std::llround(qf));
+        double sub = (static_cast<double>(a.frame) / safeFps) * (kSimFps * kSubDiv);
+        return static_cast<int64_t>(std::llround(sub));
     }
 
     static bool shouldAnalyzeRelease(PlayLayer* pl, const SimEvent& ev, bool wasDashing) {
@@ -1462,33 +1510,40 @@ private:
     void setupAction(const Macro& m) {
         const auto& A = m.actions;
         const auto& a = A[k];
-        int64_t curQf = actionToQuarterFrames(a, m.fps);
+        int64_t curSub = actionToSubSteps(a, m.fps);
 
-        lowQf = 0;
-        highQf = INT64_MAX;
+        lowSub = 0;
+        highSub = INT64_MAX;
         for (size_t i = k; i > 0; --i) {
             if (A[i - 1].player2 == a.player2 && A[i - 1].button == a.button) {
-                lowQf = actionToQuarterFrames(A[i - 1], m.fps) + 1;
+                lowSub = actionToSubSteps(A[i - 1], m.fps) + 1;
                 break;
             }
         }
         for (size_t i = k + 1; i < A.size(); ++i) {
             if (A[i].player2 == a.player2 && A[i].button == a.button) {
-                highQf = actionToQuarterFrames(A[i], m.fps) - 1;
+                highSub = actionToSubSteps(A[i], m.fps) - 1;
                 break;
             }
         }
 
-        capTotalQf = 12 * kSubDiv; // 48 cwierc-klatek = 12.00 frame
-        int curTick = static_cast<int>(curQf / kSubDiv);
+        capTotalSub = 12 * kSubDiv; // 240 krokow po 0.05 = 12.00 frame
+        int curTick = static_cast<int>(curSub / kSubDiv);
         int look = static_cast<int>(kSimFps * 0.6);
         int nextTick = (k + 1 < A.size())
-            ? static_cast<int>(actionToQuarterFrames(A[k + 1], m.fps) / kSubDiv)
+            ? static_cast<int>(actionToSubSteps(A[k + 1], m.fps) / kSubDiv)
             : curTick + static_cast<int>(kSimFps);
         endTick = std::max(std::max(curTick, nextTick) + look, curTick + 14);
 
+        int64_t boundEarly = std::min<int64_t>(curSub, curSub - lowSub);
+        maxEarlySub = static_cast<int>(std::clamp<int64_t>(boundEarly, 0, capTotalSub));
+
+        int64_t boundLate = (highSub == INT64_MAX) ? capTotalSub : (highSub - curSub);
+        maxLateSub = static_cast<int>(std::clamp<int64_t>(boundLate, 0, capTotalSub));
+
         phase = Phase::Base;
-        earlyQf = lateQf = 0;
+        earlySub = lateSub = 0;
+        searchPass = searchLo = searchHi = searchCand = 0;
     }
 
     void nextAction(const Macro& m) {
@@ -1498,23 +1553,47 @@ private:
     }
 
     void finishAction(const Macro& m) {
-        int totalQf = earlyQf + lateQf + 1;
-        windows[k] = (totalQf > capTotalQf) ? 13.0 : (static_cast<double>(totalQf) * 0.25);
+        int totalSub = earlySub + lateSub + 1;
+        windows[k] = (totalSub > capTotalSub) ? 13.0 : (static_cast<double>(totalSub) * 0.05);
         nextAction(m);
     }
 
-    void startTrial(PlayLayer* pl, const Macro& m, int shiftQf) {
+    void beginEarlySearch() {
+        earlySub = 0;
+        searchPass = 0;
+        if (maxEarlySub <= 0) {
+            beginLateSearch();
+        } else {
+            phase = Phase::EarlyCoarse;
+        }
+    }
+
+    void beginLateSearch() {
+        lateSub = 0;
+        searchPass = 0;
+        int remCap = capTotalSub - earlySub;
+        maxLateSub = std::min(maxLateSub, std::max(0, remCap));
+        if (maxLateSub <= 0) {
+            phase = Phase::LateFine;
+            searchLo = 1;
+            searchHi = 0;
+        } else {
+            phase = Phase::LateCoarse;
+        }
+    }
+
+    void startTrial(PlayLayer* pl, const Macro& m, int shiftSub) {
         const auto& A = m.actions;
         tEvents.clear();
         tEvents.reserve(A.size());
 
         for (size_t i = 0; i < A.size(); ++i) {
-            int64_t qf = actionToQuarterFrames(A[i], m.fps);
-            if (i == k) qf = std::max<int64_t>(0, qf + shiftQf);
+            int64_t sub = actionToSubSteps(A[i], m.fps);
+            if (i == k) sub = std::max<int64_t>(0, sub + shiftSub);
 
             SimEvent ev;
-            ev.tick240 = static_cast<int>(qf / kSubDiv);
-            ev.subQf = static_cast<int>(qf % kSubDiv);
+            ev.tick240 = static_cast<int>(sub / kSubDiv);
+            ev.subStep = static_cast<int>(sub % kSubDiv);
             ev.origIdx = i;
             ev.button = A[i].button;
             ev.down = A[i].down;
@@ -1525,7 +1604,7 @@ private:
         std::stable_sort(tEvents.begin(), tEvents.end(),
             [](const SimEvent& a, const SimEvent& b) {
                 if (a.tick240 != b.tick240) return a.tick240 < b.tick240;
-                return a.subQf < b.subQf;
+                return a.subStep < b.subStep;
             });
 
         tCur = 0;
@@ -1546,29 +1625,55 @@ private:
     }
 
     void startNextTrial(PlayLayer* pl, const Macro& m) {
-        int64_t baseQf = actionToQuarterFrames(m.actions[k], m.fps);
         while (true) {
             switch (phase) {
                 case Phase::Base:
                     startTrial(pl, m, 0);
                     return;
-                case Phase::Early: {
-                    int64_t qf = baseQf - (earlyQf + 1);
-                    if (qf < lowQf || qf < 0 || earlyQf + lateQf + 1 > capTotalQf) {
-                        phase = Phase::Late;
+
+                case Phase::EarlyCoarse: {
+                    if (searchPass >= maxEarlySub) {
+                        earlySub = maxEarlySub;
+                        beginLateSearch();
                         continue;
                     }
-                    startTrial(pl, m, -(earlyQf + 1));
+                    searchCand = std::min(searchPass + kSubDiv, maxEarlySub);
+                    startTrial(pl, m, -searchCand);
                     return;
                 }
-                case Phase::Late: {
-                    int64_t qf = baseQf + (lateQf + 1);
-                    if (qf > highQf || earlyQf + lateQf + 1 > capTotalQf) {
+
+                case Phase::EarlyFine: {
+                    if (searchLo > searchHi) {
+                        earlySub = searchPass;
+                        beginLateSearch();
+                        continue;
+                    }
+                    searchCand = searchLo + (searchHi - searchLo) / 2;
+                    startTrial(pl, m, -searchCand);
+                    return;
+                }
+
+                case Phase::LateCoarse: {
+                    if (searchPass >= maxLateSub) {
+                        lateSub = maxLateSub;
                         finishAction(m);
                         if (finished) return;
                         continue;
                     }
-                    startTrial(pl, m, lateQf + 1);
+                    searchCand = std::min(searchPass + kSubDiv, maxLateSub);
+                    startTrial(pl, m, searchCand);
+                    return;
+                }
+
+                case Phase::LateFine: {
+                    if (searchLo > searchHi) {
+                        lateSub = searchPass;
+                        finishAction(m);
+                        if (finished) return;
+                        continue;
+                    }
+                    searchCand = searchLo + (searchHi - searchLo) / 2;
+                    startTrial(pl, m, searchCand);
                     return;
                 }
             }
@@ -1590,7 +1695,7 @@ private:
                 if (ok) {
                     anyBaseOk = true;
                     baseFailStreak = 0;
-                    phase = Phase::Early;
+                    beginEarlySearch();
                 } else {
                     ++baseFailStreak;
                     windows[k] = 0.0;
@@ -1602,19 +1707,57 @@ private:
                     nextAction(m);
                 }
                 break;
-            case Phase::Early:
+
+            case Phase::EarlyCoarse:
                 if (ok) {
-                    ++earlyQf;
-                    if (earlyQf + lateQf + 1 > capTotalQf) finishAction(m);
+                    searchPass = searchCand;
+                    if (searchPass >= maxEarlySub) {
+                        earlySub = maxEarlySub;
+                        beginLateSearch();
+                    }
                 } else {
-                    phase = Phase::Late;
+                    searchLo = searchPass + 1;
+                    searchHi = searchCand - 1;
+                    phase = Phase::EarlyFine;
                 }
                 break;
-            case Phase::Late:
+
+            case Phase::EarlyFine:
                 if (ok) {
-                    ++lateQf;
-                    if (earlyQf + lateQf + 1 > capTotalQf) finishAction(m);
+                    searchPass = searchCand;
+                    searchLo = searchCand + 1;
                 } else {
+                    searchHi = searchCand - 1;
+                }
+                if (searchLo > searchHi) {
+                    earlySub = searchPass;
+                    beginLateSearch();
+                }
+                break;
+
+            case Phase::LateCoarse:
+                if (ok) {
+                    searchPass = searchCand;
+                    if (searchPass >= maxLateSub) {
+                        lateSub = maxLateSub;
+                        finishAction(m);
+                    }
+                } else {
+                    searchLo = searchPass + 1;
+                    searchHi = searchCand - 1;
+                    phase = Phase::LateFine;
+                }
+                break;
+
+            case Phase::LateFine:
+                if (ok) {
+                    searchPass = searchCand;
+                    searchLo = searchCand + 1;
+                } else {
+                    searchHi = searchCand - 1;
+                }
+                if (searchLo > searchHi) {
+                    lateSub = searchPass;
                     finishAction(m);
                 }
                 break;
@@ -1622,11 +1765,16 @@ private:
         trialRunning = false;
     }
 
-    void recordPlayerPos(PlayerObject* p, int idx) {
+    void recordPlayerState(PlayerObject* p, int idx) {
         if (!p) return;
         pPosHist[idx][2] = pPosHist[idx][1];
         pPosHist[idx][1] = pPosHist[idx][0];
         pPosHist[idx][0] = p->getPosition();
+
+        pVelHist[idx][2] = pVelHist[idx][1];
+        pVelHist[idx][1] = pVelHist[idx][0];
+        pVelHist[idx][0] = p->m_yVelocity;
+
         pHistCount[idx]++;
     }
 
@@ -1644,8 +1792,8 @@ private:
             } else {
                 int rel = tMf;
 
-                recordPlayerPos(pl->m_player1, 0);
-                recordPlayerPos(pl->m_player2, 1);
+                recordPlayerState(pl->m_player1, 0);
+                recordPlayerState(pl->m_player2, 1);
 
                 struct SubStepPost {
                     bool active = false;
@@ -1653,7 +1801,6 @@ private:
                     CCPoint posClick = {0.f, 0.f};
                     double vyClick = 0.0;
                     bool wasOnGround = false;
-                    bool wasUpsideDown = false;
                 };
                 SubStepPost postFix[2];
 
@@ -1672,10 +1819,10 @@ private:
 
                     PlayerObject* p = ev.player2 ? pl->m_player2 : pl->m_player1;
 
-                    // Jesli akcja ma przesuniecie cwierc-klatkowe (0.25, 0.50, 0.75),
-                    // przesuwamy gracza do dokladnej pozycji przed kliknieciem.
-                    if (ev.origIdx == k && ev.subQf > 0 && p && pHistCount[pIdx] >= 3 && !postFix[pIdx].active) {
-                        double alpha = static_cast<double>(ev.subQf) * 0.25;
+                    // Jesli akcja wypada wewnatrz klatki (0.05..0.95), przesuwamy gracza
+                    // do dokladnej pozycji i predkosci sub-tickowej przed kliknieciem.
+                    if (ev.origIdx == k && ev.subStep > 0 && p && pHistCount[pIdx] >= 3 && !postFix[pIdx].active) {
+                        double alpha = static_cast<double>(ev.subStep) * 0.05;
                         CCPoint pos0 = pPosHist[pIdx][0];
                         double dxPrev = pos0.x - pPosHist[pIdx][1].x;
                         double dyPrev = pos0.y - pPosHist[pIdx][1].y;
@@ -1684,16 +1831,17 @@ private:
 
                         double dxPre = alpha * dxPrev;
                         double dyPre = alpha * dyPrev + 0.5 * alpha * (1.0 + alpha) * ddy;
+                        double dvyPrev = pVelHist[pIdx][0] - pVelHist[pIdx][1];
 
                         p->setPosition({
                             static_cast<float>(pos0.x + dxPre),
                             static_cast<float>(pos0.y + dyPre)
                         });
+                        p->m_yVelocity = pVelHist[pIdx][0] + alpha * dvyPrev;
 
                         postFix[pIdx].active = true;
                         postFix[pIdx].alpha = alpha;
                         postFix[pIdx].wasOnGround = p->m_isOnGround;
-                        postFix[pIdx].wasUpsideDown = p->m_isUpsideDown;
                     }
 
                     if (ev.button == 1 && ev.down) tWasDashing[pIdx] = false;
@@ -1721,9 +1869,10 @@ private:
                         if (!p || p->m_isDead) continue;
 
                         CCPoint posAfter = p->getPosition();
+                        double dxPost = posAfter.x - postFix[pIdx].posClick.x;
                         double dyPost = posAfter.y - postFix[pIdx].posClick.y;
                         bool landed = !postFix[pIdx].wasOnGround && p->m_isOnGround;
-                        bool teleported = std::abs(dyPost) > 45.0;
+                        bool teleported = std::abs(dyPost) > 45.0 || std::abs(dxPost) > 45.0;
 
                         if (!landed && !teleported) {
                             double alpha = postFix[pIdx].alpha;
@@ -1731,7 +1880,10 @@ private:
                             double dvyPost = p->m_yVelocity - postFix[pIdx].vyClick;
                             double dyRem = rem * dyPost - 0.5 * alpha * rem * dvyPost * (1.0 / kSimFps);
 
-                            p->setPositionY(static_cast<float>(postFix[pIdx].posClick.y + dyRem));
+                            p->setPosition({
+                                static_cast<float>(postFix[pIdx].posClick.x + rem * dxPost),
+                                static_cast<float>(postFix[pIdx].posClick.y + dyRem)
+                            });
                             p->m_yVelocity = postFix[pIdx].vyClick + rem * dvyPost;
                         }
                     }
@@ -1853,7 +2005,7 @@ class $modify(FWCPlayLayer, PlayLayer) {
         if (m_objectLayer) {
             if (auto overlay = OverlayNode::create()) {
                 overlay->setID("frame-window-world-overlay");
-                overlay->setZOrder(999);
+                overlay->setZOrder(1500);
                 m_objectLayer->addChild(overlay);
                 d.worldOverlay = overlay;
             }
@@ -1974,7 +2126,7 @@ public:
         frame->setPosition({cx, cy});
         this->m_mainLayer->addChild(frame, 1);
 
-        m_titleLabel = CCLabelBMFont::create("Analiza klikow i puszczen (0.25f)...", "goldFont.fnt");
+        m_titleLabel = CCLabelBMFont::create("Analiza klikow i puszczen (0.05f)...", "goldFont.fnt");
         m_titleLabel->setScale(0.74f);
         m_titleLabel->setPosition({cx, cy + 84.f});
         this->m_mainLayer->addChild(m_titleLabel, 2);
@@ -2335,7 +2487,7 @@ protected:
             lbl->setPosition({58.f, winSize.height - y});
             m_mainLayer->addChild(lbl);
         };
-        addToggle(m_cbfToggle, menu_selector(ModPopup::onToggleCBF), S.cbfEnabled, 116.f, "Tryb CBF (dokladnosc 0.25f, trudnosc 0.00)");
+        addToggle(m_cbfToggle, menu_selector(ModPopup::onToggleCBF), S.cbfEnabled, 116.f, "Tryb CBF (dokladnosc 0.05f, trudnosc 0.00)");
         addToggle(m_autoPlayToggle, menu_selector(ModPopup::onToggleAutoPlay), S.autoPlayMacro, 143.f, "Odtwarzaj makro automatycznie w grze");
         addToggle(m_ringsToggle, menu_selector(ModPopup::onToggleRings), S.showWorldRings, 170.f, "Pokazuj koleczka przy klikach i puszczeniach");
         addToggle(m_soundToggle, menu_selector(ModPopup::onToggleSounds), S.playClickSounds, 197.f, "Dzwieki przy kolkach framow");
