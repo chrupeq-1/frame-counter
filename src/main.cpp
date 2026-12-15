@@ -14,7 +14,8 @@
 //     przyciskow platformerowych (btn 1/2/3).
 //   * Analiza: kazda proba = pelna, deterministyczna symulacja od startu
 //     poziomu, z przesunieciem JEDNEJ akcji o N tickow. Okno = ilosc tickow
-//     w ktorych poziom nadal da sie przejsc (proporcjonalnie do FPS makra).
+//     przeliczona proporcjonalnie do FPS makra (ticks * 60.0 / fps), wiec np.
+//     przy 240 FPS 4 ticki = 1.0, 16 tickow = 4.0 (bialy tier).
 //   * Blokada ekranow koncowych (EndLevelLayer) podczas symulacji analizy.
 //   * Cache analizy jest powiazany z hashem pliku makra.
 // ============================================================================
@@ -79,7 +80,7 @@ public:
     enumKeyCodes toggleKey = KEY_Insert;
 
     Macro macro;
-    std::vector<double> windows;       // rownolegle do macro.actions; w jednostkach FPS makra (<0 = brak analizy)
+    std::vector<double> windows;       // rownolegle do macro.actions; przeliczone na 60Hz (<0 = brak analizy)
     bool isAnalysisScreenOpen = false;
 
     static ModSettings& get() {
@@ -89,16 +90,6 @@ public:
 
     bool hasAnalysis() const {
         return !macro.empty() && windows.size() == macro.actions.size();
-    }
-
-    double activeFPS() const {
-        if (!macro.empty() && macro.fps > 1.0) return macro.fps;
-        return macroFPS > 1.0 ? macroFPS : 240.0;
-    }
-
-    static double maxWindowForFPS(double fps) {
-        double safeFps = fps > 1.0 ? fps : 60.0;
-        return 12.0 * (safeFps / 60.0);
     }
 
     void loadFromSaved() {
@@ -127,70 +118,47 @@ public:
         mod->setSavedValue("toggle-key", static_cast<int>(toggleKey));
     }
 
-    static std::string fmtTierBound(double v) {
-        if (std::abs(v - std::round(v)) < 0.01) {
-            return fmt::format("{}", static_cast<int>(std::round(v)));
-        }
-        return fmt::format("{:.1f}", v);
-    }
-
-    // Tiery sa skalowane proporcjonalnie do FPS makra (baza 12 klatek przy 60 FPS -> 48 przy 240 FPS itd.)
-    static std::vector<TierDefinition> getCBFTiers(double fps = 60.0) {
-        double s = (fps > 1.0 ? fps : 60.0) / 60.0;
-        auto mkLabel = [&](double lo, double hi) {
-            return fmt::format("{}-{}", fmtTierBound(lo * s), fmtTierBound(hi * s));
-        };
+    static std::vector<TierDefinition> getCBFTiers() {
         return {
-            {fmt::format("<={}", fmtTierBound(12.0 * s)), 10.0 * s + 1e-4, 12.0 * s, {185, 130, 255}},
-            {fmt::format("<{}",  fmtTierBound(10.0 * s)),  8.0 * s + 1e-4, 10.0 * s, {135, 145, 255}},
-            {mkLabel(6.0, 8.0),                            6.0 * s + 1e-4,  8.0 * s, {115, 180, 255}},
-            {mkLabel(5.0, 6.0),                            5.0 * s + 1e-4,  6.0 * s, {110, 240, 255}},
-            {mkLabel(4.0, 5.0),                            4.0 * s + 1e-4,  5.0 * s, {115, 245, 130}},
-            {mkLabel(3.0, 4.0),                            3.0 * s + 1e-4,  4.0 * s, {255, 245, 105}},
-            {mkLabel(2.0, 3.0),                            2.0 * s + 1e-4,  3.0 * s, {255, 175,  65}},
-            {mkLabel(1.0, 2.0),                            1.0 * s + 1e-4,  2.0 * s, {255, 100,  75}},
-            {mkLabel(0.0, 1.0),                            0.0,             1.0 * s, {255,  95, 125}}
+            {"<=12", 10.0001, 12.00, {185, 130, 255}},
+            {"<10",   8.0001, 10.00, {135, 145, 255}},
+            {"6-8",   6.0001,  8.00, {115, 180, 255}},
+            {"5-6",   5.0001,  6.00, {110, 240, 255}},
+            {"4-5",   4.0001,  5.00, {115, 245, 130}},
+            {"3-4",   3.0001,  4.00, {255, 245, 105}},
+            {"2-3",   2.0001,  3.00, {255, 175,  65}},
+            {"1-2",   1.0001,  2.00, {255, 100,  75}},
+            {"0-1",   0.0000,  1.00, {255,  95, 125}}
         };
     }
 
-    static std::vector<TierDefinition> getNonCBFTiers(double fps = 60.0) {
-        double s = (fps > 1.0 ? fps : 60.0) / 60.0;
-        auto r = [&](double v) { return std::max(1.0, std::round(v * s)); };
-        auto mkRange = [&](double lo, double hi) {
-            int a = static_cast<int>(r(lo));
-            int b = static_cast<int>(r(hi));
-            return (a >= b) ? fmt::format("{}", b) : fmt::format("{}-{}", a, b);
-        };
+    static std::vector<TierDefinition> getNonCBFTiers() {
         return {
-            {fmt::format("<={}", static_cast<int>(r(12.0))), r(8.0) + 1.0, r(12.0), {135, 145, 255}},
-            {mkRange(7.0, 8.0),                              r(6.0) + 1.0, r(8.0),  {115, 180, 255}},
-            {mkRange(5.0, 6.0),                              r(4.0) + 1.0, r(6.0),  {115, 245, 130}},
-            {fmt::format("{}", static_cast<int>(r(4.0))),    r(3.0) + 1.0, r(4.0),  {255, 255, 255}},
-            {fmt::format("{}", static_cast<int>(r(3.0))),    r(2.0) + 1.0, r(3.0),  {255, 245, 105}},
-            {fmt::format("{}", static_cast<int>(r(2.0))),    r(1.0) + 1.0, r(2.0),  {255, 175,  65}},
-            {mkRange(1.0, 1.0),                              1.0,          r(1.0),  {255,  95,  85}}
+            {"<=12", 9.0, 12.0, {135, 145, 255}},
+            {"7-8",  7.0,  8.0, {115, 180, 255}},
+            {"5-6",  5.0,  6.0, {115, 245, 130}},
+            {"4",    4.0,  4.0, {255, 255, 255}},
+            {"3",    3.0,  3.0, {255, 245, 105}},
+            {"2",    2.0,  2.0, {255, 175,  65}},
+            {"1",    1.0,  1.0, {255,  95,  85}}
         };
     }
 
-    static bool isValidWindow(double w, double fps) {
-        double maxW = maxWindowForFPS(fps);
-        return w > 0.0 && w <= maxW + 1e-6;
-    }
+    static bool isValidWindow(double w) { return w > 0.0 && w <= 12.0; }
 
-    static int matchTierIndex(double windowMacroFps, bool cbf, double fps) {
-        auto tiers = cbf ? getCBFTiers(fps) : getNonCBFTiers(fps);
-        double maxW = maxWindowForFPS(fps);
-        double val = cbf ? windowMacroFps : std::max(1.0, std::round(windowMacroFps));
-        if (val > maxW + 1e-6 || val <= 0.0) return -1;
+    static int matchTierIndex(double window60Hz, bool cbf) {
+        auto tiers = cbf ? getCBFTiers() : getNonCBFTiers();
+        double val = cbf ? window60Hz : std::max(1.0, std::round(window60Hz));
+        if (val > 12.0 || val <= 0.0) return -1;
         for (int i = 0; i < static_cast<int>(tiers.size()); ++i) {
-            if (val >= tiers[i].minInclusive - 1e-6 && val <= tiers[i].maxInclusive + 1e-6) return i;
+            if (val >= tiers[i].minInclusive && val <= tiers[i].maxInclusive) return i;
         }
         return -1;
     }
 
-    static ccColor3B getColorForWindow(double windowMacroFps, bool cbf, double fps) {
-        auto tiers = cbf ? getCBFTiers(fps) : getNonCBFTiers(fps);
-        int idx = matchTierIndex(windowMacroFps, cbf, fps);
+    static ccColor3B getColorForWindow(double window60Hz, bool cbf) {
+        auto tiers = cbf ? getCBFTiers() : getNonCBFTiers();
+        int idx = matchTierIndex(window60Hz, cbf);
         if (idx >= 0 && idx < static_cast<int>(tiers.size())) return tiers[idx].color;
         return {200, 200, 200};
     }
@@ -512,7 +480,7 @@ public:
     }
 
     static std::string filePath() {
-        return (Mod::get()->getSaveDir() / "fwc_cache_v4.json").string();
+        return (Mod::get()->getSaveDir() / "fwc_cache_v3.json").string();
     }
 
     static matjson::Value loadRoot() {
@@ -559,8 +527,6 @@ public:
 
         if (e["hash"].asString().unwrapOr("") != fmt::format("{}", macroSig(S.macro))) return false;
         if (e["count"].asInt().unwrapOr(-1) != static_cast<int>(S.macro.actions.size())) return false;
-        double savedFps = e["fps"].asDouble().unwrapOr(0.0);
-        if (std::abs(savedFps - S.macro.fps) > 0.5) return false;
         if (!e.contains("windows") || !e["windows"].isArray()) return false;
 
         auto arrRes = e["windows"].asArray();
@@ -568,12 +534,11 @@ public:
         auto arr = std::move(arrRes).unwrap();
         if (arr.size() != S.macro.actions.size()) return false;
 
-        double fps = S.activeFPS();
         size_t valid = 0;
         for (const auto& item : arr) {
             double w = item.asDouble().unwrapOr(-1.0);
             S.windows.push_back(w);
-            if (ModSettings::isValidWindow(w, fps)) valid++;
+            if (ModSettings::isValidWindow(w)) valid++;
         }
         if (validOut) *validOut = valid;
         return valid > 0;
@@ -595,7 +560,6 @@ public:
 class CounterHUD : public CCNode {
 private:
     bool m_currentCBF = true;
-    double m_currentFPS = 240.0;
     std::vector<TierDefinition> m_tiers;
     std::vector<int> m_counts;
     std::vector<CCLabelBMFont*> m_countLabels;
@@ -622,19 +586,17 @@ public:
         auto winSize = CCDirector::sharedDirector()->getWinSize();
         this->setPosition({winSize.width - 14.f, winSize.height - 14.f});
         this->setZOrder(150);
-        auto& S = ModSettings::get();
-        rebuildLayout(S.cbfEnabled, S.activeFPS());
+        rebuildLayout(ModSettings::get().cbfEnabled);
         return true;
     }
 
-    void rebuildLayout(bool cbfMode, double fps) {
+    void rebuildLayout(bool cbfMode) {
         this->removeAllChildren();
         m_countLabels.clear();
         m_glowSprites.clear();
 
         m_currentCBF = cbfMode;
-        m_currentFPS = fps > 1.0 ? fps : 240.0;
-        m_tiers = cbfMode ? ModSettings::getCBFTiers(m_currentFPS) : ModSettings::getNonCBFTiers(m_currentFPS);
+        m_tiers = cbfMode ? ModSettings::getCBFTiers() : ModSettings::getNonCBFTiers();
         m_counts.assign(m_tiers.size(), 0);
         m_lastHighlightedIdx = -1;
 
@@ -704,12 +666,10 @@ public:
 
     void setInfo(const std::string& i) { m_info = i; updateMacroStatus(m_lastExec, m_lastTotal, m_lastActive); }
 
-    void registerAction(double windowMacroFps, double fps) {
-        if (m_currentCBF != ModSettings::get().cbfEnabled || std::abs(m_currentFPS - fps) > 0.5) {
-            rebuildLayout(ModSettings::get().cbfEnabled, fps);
-        }
+    void registerAction(double window60Hz) {
+        if (m_currentCBF != ModSettings::get().cbfEnabled) rebuildLayout(ModSettings::get().cbfEnabled);
 
-        int idx = ModSettings::matchTierIndex(windowMacroFps, m_currentCBF, m_currentFPS);
+        int idx = ModSettings::matchTierIndex(window60Hz, m_currentCBF);
         if (idx < 0 || idx >= static_cast<int>(m_counts.size())) return;
 
         m_counts[idx]++;
@@ -764,22 +724,21 @@ public:
 // 5. EFEKTY (dzwiek + kolko)
 // ============================================================================
 
-static void playClickSound(double w, bool cbf, double fps) {
+static void playClickSound(double w, bool cbf) {
     if (!ModSettings::get().playClickSounds) return;
     auto engine = FMODAudioEngine::sharedEngine();
     if (!engine) return;
-    double scale = (fps > 1.0 ? fps : 60.0) / 60.0;
-    double val = (cbf ? w : std::max(1.0, std::round(w))) / scale;
+    double val = cbf ? w : std::max(1.0, std::round(w));
     if (val <= 1.0001) engine->playEffect("crystal01.ogg", 1.15f, 1.0f, 1.0f);
     else if (val <= 2.0001) engine->playEffect("gold01.ogg", 1.05f, 1.0f, 0.90f);
     else if (val <= 4.0001) engine->playEffect("counter003.ogg", 1.30f, 1.0f, 0.70f);
     else engine->playEffect("counter003.ogg", 1.00f, 1.0f, 0.40f);
 }
 
-static void spawnActionCircle(CCNode* parent, CCPoint pos, double w, bool cbf, double fps) {
+static void spawnActionCircle(CCNode* parent, CCPoint pos, double w, bool cbf) {
     if (!parent) return;
 
-    ccColor3B color = ModSettings::getColorForWindow(w, cbf, fps);
+    ccColor3B color = ModSettings::getColorForWindow(w, cbf);
     auto container = CCNode::create();
     container->setPosition(pos);
     container->setZOrder(500);
@@ -958,7 +917,7 @@ public:
     void refreshHud() {
         auto& S = ModSettings::get();
         if (hud) {
-            hud->rebuildLayout(S.cbfEnabled, S.activeFPS());
+            hud->rebuildLayout(S.cbfEnabled);
             hud->updateMacroStatus(cursor, S.macro.actions.size(), S.autoPlayMacro);
         }
     }
@@ -986,14 +945,13 @@ public:
     void onActionPlayed(GJBaseGameLayer* gl, size_t idx) {
         auto& S = ModSettings::get();
         if (!S.hasAnalysis()) return;
-        double fps = S.activeFPS();
         double w = S.windows[idx];
-        if (!ModSettings::isValidWindow(w, fps)) return;
+        if (!ModSettings::isValidWindow(w)) return;
 
-        if (hud) hud->registerAction(w, fps);
-        playClickSound(w, S.cbfEnabled, fps);
+        if (hud) hud->registerAction(w);
+        playClickSound(w, S.cbfEnabled);
         if (S.showWorldRings && worldOverlay && gl->m_player1) {
-            spawnActionCircle(worldOverlay, gl->m_player1->getPosition(), w, S.cbfEnabled, fps);
+            spawnActionCircle(worldOverlay, gl->m_player1->getPosition(), w, S.cbfEnabled);
         }
     }
 };
@@ -1200,7 +1158,7 @@ inline OverlayNode::~OverlayNode() {
 }
 
 // ============================================================================
-// 7. ANALIZATOR OKIEN KLATEK (wynik bezposrednio w jednostkach FPS makra)
+// 7. ANALIZATOR OKIEN KLATEK (skalowany do FPS makra)
 // ============================================================================
 
 class AudioMute {
@@ -1318,7 +1276,8 @@ private:
             if (A[i].player2 == a.player2 && A[i].button == a.button) { highF = A[i].frame - 1; break; }
         }
 
-        capTotal = std::max(1, static_cast<int>(std::round(ModSettings::maxWindowForFPS(m.fps))));
+        // Przy 240 FPS max 12 klatek 60Hz = 48 tickow; przy 60 FPS = 12 tickow itd.
+        capTotal = std::max(1, static_cast<int>(std::round(12.0 * m.fps / 60.0)));
         int look = static_cast<int>(m.fps * 0.6);
         int nextF = (k + 1 < A.size()) ? A[k + 1].frame : a.frame + static_cast<int>(m.fps);
         endF = std::max(std::max(a.frame, nextF) + look, a.frame + capTotal + 2);
@@ -1335,8 +1294,8 @@ private:
 
     void finishAction(const Macro& m) {
         int ticks = early + late + 1;
-        // Wynik bezposrednio w klatkach makra (1 tick = 1 klatka przy m.fps)
-        windows[k] = (ticks > capTotal) ? static_cast<double>(capTotal + 1) : static_cast<double>(ticks);
+        // Dzielimy przez (fps / 60) -> przy 240 FPS: 4 ticki = 1.0, 16 tickow = 4.0 (bialy tier)
+        windows[k] = (ticks > capTotal) ? 13.0 : static_cast<double>(ticks) * 60.0 / m.fps;
         nextAction(m);
     }
 
@@ -1572,13 +1531,13 @@ class $modify(FWCPlayLayer, PlayLayer) {
 
         d.resetMonitor();
         d.resetState();
-        hud->rebuildLayout(S.cbfEnabled, S.activeFPS());
+        hud->rebuildLayout(S.cbfEnabled);
         hud->updateMacroStatus(0, S.macro.actions.size(), S.autoPlayMacro);
         return true;
     }
 
-    // Podczas analizy (raw == true lub otwarty ekran analizy) blokujemy wyskakiwanie
-    // ekranu koncowego (EndLevelLayer), zeby nie nakladalo sie kilkadziesiat okien naraz.
+    // Podczas analizy blokujemy wyskakiwanie ekranu koncowego (EndLevelLayer),
+    // zeby nie nakladalo sie kilkadziesiat okien naraz po zakonczeniu symulacji.
     void levelComplete() {
         if (Driver::get().raw || ModSettings::get().isAnalysisScreenOpen) {
             this->m_hasCompletedLevel = true;
@@ -1797,7 +1756,6 @@ public:
         PlatformToolbox::showCursor();
     }
 
-    // Usuwa ewentualne ekrany koncowe (EndLevelLayer), jesli jakis mod je wywolal w tle
     void cleanupEndScreens(PlayLayer* pl) {
         if (auto scene = CCDirector::sharedDirector()->getRunningScene()) {
             CCArrayExt<CCNode*> children = scene->getChildren();
@@ -1856,13 +1814,12 @@ public:
             Driver::get().raw = false;
             S.windows = az.windows;
 
-            double fps = S.activeFPS();
             size_t valid = 0;
-            for (double w : S.windows) if (ModSettings::isValidWindow(w, fps)) valid++;
+            for (double w : S.windows) if (ModSettings::isValidWindow(w)) valid++;
 
             LevelCache::save(pl);
             Driver::get().refreshHud();
-            finishUI(valid > 0, fmt::format("Gotowe! Wykryto {} timingow ({} FPS).", valid, static_cast<int>(std::round(fps))));
+            finishUI(valid > 0, fmt::format("Gotowe! Wykryto {} timingow (kliki + puszczenia).", valid));
         }
     }
 
