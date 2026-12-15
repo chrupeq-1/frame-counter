@@ -13,9 +13,11 @@
 //   * Zachowana kolejnosc inputow z pliku (stable sort po klatce) + obsluga
 //     przyciskow platformerowych (btn 1/2/3).
 //   * Analiza: kazda proba = pelna, deterministyczna symulacja od startu
-//     poziomu, z przesunieciem JEDNEJ akcji o N tickow. Okno = dokladna ilosc
-//     tickow (1 tick przy 240 FPS = 1 frame), w ktorych poziom nadal da sie
-//     przejsc.
+//     poziomu, z przesunieciem JEDNEJ akcji o N tickow. Release jest
+//     analizowany tylko dla wave, ship, robot oraz kazdego dash orba.
+//   * Tryb CBF: przelicza okno czasowe w ms na 240Hz frame'y wg skali Syzzi'ego
+//     oraz wylicza srednia trudnosc (sredni czas w ms na click -> wynik w frame
+//     zaokraglony do czesci setnych).
 //   * Cache analizy jest powiazany z hashem pliku makra.
 // ============================================================================
 
@@ -120,7 +122,7 @@ public:
     static std::vector<TierDefinition> getCBFTiers() {
         return {
             {"<=12", 10.0001, 12.00, {185, 130, 255}},
-            {"<10",   8.0001, 10.00, {135, 145, 255}},
+            {"8-10",  8.0001, 10.00, {135, 145, 255}},
             {"6-8",   6.0001,  8.00, {115, 180, 255}},
             {"5-6",   5.0001,  6.00, {110, 240, 255}},
             {"4-5",   4.0001,  5.00, {115, 245, 130}},
@@ -143,11 +145,90 @@ public:
         };
     }
 
-    static bool isValidWindow(double w) { return w > 0.0 && w <= 12.0; }
+    static double roundToHundredths(double val) {
+        return std::round(val * 100.0) / 100.0;
+    }
+
+    static double ticksToMs(double ticks, double fps) {
+        double safeFps = fps > 0.0 ? fps : 240.0;
+        return ticks * (1000.0 / safeFps);
+    }
+
+    // Przeliczenie czasu w ms na 240Hz frame'y CBF zgodnie z wytycznymi ze zdjecia:
+    //  0.0 -  4.2 ms ( 1/240s) -> 0 - 1 Frames
+    //  4.2 -  8.3 ms ( 2/240s) -> 1 - 2 Frames
+    //  8.3 - 12.5 ms ( 3/240s) -> 2 - 3 Frames
+    // 12.5 - 16.7 ms ( 4/240s) -> 3 - 4 Frames
+    // 16.7 - 20.8 ms ( 5/240s) -> 4 - 5 Frames
+    // 20.8 - 29.2 ms ( 7/240s) -> 5 - 6 Frames
+    // 29.2 - 37.5 ms ( 9/240s) -> 6 - 8 Frames
+    // 37.5 - 45.8 ms (11/240s) -> 8 - 10 Frames
+    // 45.8 - 50.0 ms (12/240s) -> 10 - 12 Frames (<=12)
+    static double msToCbfFrames(double ms) {
+        if (ms <= 0.0) return 0.0;
+
+        constexpr double kTick240 = 1000.0 / 240.0; // 4.1666666667 ms
+        struct Knot { double ms; double frames; };
+        constexpr Knot kScale[] = {
+            { 0.0 * kTick240,  0.0 },
+            { 1.0 * kTick240,  1.0 }, // ~4.2 ms
+            { 2.0 * kTick240,  2.0 }, // ~8.3 ms
+            { 3.0 * kTick240,  3.0 }, // 12.5 ms
+            { 4.0 * kTick240,  4.0 }, // ~16.7 ms
+            { 5.0 * kTick240,  5.0 }, // ~20.8 ms
+            { 7.0 * kTick240,  6.0 }, // ~29.2 ms
+            { 9.0 * kTick240,  8.0 }, // 37.5 ms
+            {11.0 * kTick240, 10.0 }, // ~45.8 ms
+            {12.0 * kTick240, 12.0 }  // 50.0 ms
+        };
+
+        constexpr size_t n = sizeof(kScale) / sizeof(kScale[0]);
+        for (size_t i = 0; i + 1 < n; ++i) {
+            if (ms <= kScale[i + 1].ms + 1e-9) {
+                double spanMs = kScale[i + 1].ms - kScale[i].ms;
+                double t = spanMs > 0.0 ? std::clamp((ms - kScale[i].ms) / spanMs, 0.0, 1.0) : 0.0;
+                return kScale[i].frames + t * (kScale[i + 1].frames - kScale[i].frames);
+            }
+        }
+        return 12.0 + (ms - kScale[n - 1].ms) / kTick240;
+    }
+
+    static double windowToDisplayValue(double rawTicks, double fps, bool cbf) {
+        if (!cbf) return rawTicks;
+        return roundToHundredths(msToCbfFrames(ticksToMs(rawTicks, fps)));
+    }
+
+    static bool isValidWindow(double w, double fps = 240.0) {
+        if (w <= 0.0) return false;
+        double safeFps = fps > 0.0 ? fps : 240.0;
+        return ticksToMs(w, safeFps) <= 50.0001;
+    }
+
+    bool computeCbfStats(double& avgMsOut, double& avgFramesOut, size_t& countOut) const {
+        avgMsOut = 0.0;
+        avgFramesOut = 0.0;
+        countOut = 0;
+        if (!hasAnalysis() || macro.fps <= 0.0) return false;
+
+        double totalMs = 0.0;
+        size_t count = 0;
+        for (double w : windows) {
+            if (!isValidWindow(w, macro.fps)) continue;
+            totalMs += ticksToMs(w, macro.fps);
+            ++count;
+        }
+        if (count == 0) return false;
+
+        avgMsOut = totalMs / static_cast<double>(count);
+        avgFramesOut = roundToHundredths(msToCbfFrames(avgMsOut));
+        countOut = count;
+        return true;
+    }
 
     static int matchTierIndex(double w, bool cbf) {
         auto tiers = cbf ? getCBFTiers() : getNonCBFTiers();
-        double val = cbf ? w : std::max(1.0, std::round(w));
+        double val = cbf ? windowToDisplayValue(w, get().macro.fps, true)
+                         : std::max(1.0, std::round(w));
         if (val > 12.0 || val <= 0.0) return -1;
         for (int i = 0; i < static_cast<int>(tiers.size()); ++i) {
             if (val >= tiers[i].minInclusive && val <= tiers[i].maxInclusive) return i;
@@ -159,6 +240,15 @@ public:
         auto tiers = cbf ? getCBFTiers() : getNonCBFTiers();
         int idx = matchTierIndex(w, cbf);
         if (idx >= 0 && idx < static_cast<int>(tiers.size())) return tiers[idx].color;
+        return {200, 200, 200};
+    }
+
+    static ccColor3B getColorForCbfFrames(double cbfFrames) {
+        auto tiers = getCBFTiers();
+        double val = std::clamp(cbfFrames, 0.0, 12.0);
+        for (const auto& t : tiers) {
+            if (val >= t.minInclusive && val <= t.maxInclusive) return t.color;
+        }
         return {200, 200, 200};
     }
 };
@@ -482,7 +572,7 @@ public:
     }
 
     static std::string filePath() {
-        return (Mod::get()->getSaveDir() / "fwc_cache_v5.json").string();
+        return (Mod::get()->getSaveDir() / "fwc_cache_v7.json").string();
     }
 
     static matjson::Value loadRoot() {
@@ -536,11 +626,12 @@ public:
         auto arr = std::move(arrRes).unwrap();
         if (arr.size() != S.macro.actions.size()) return false;
 
+        double cachedFps = e["fps"].asDouble().unwrapOr(S.macro.fps);
         size_t valid = 0;
         for (const auto& item : arr) {
             double w = item.asDouble().unwrapOr(-1.0);
             S.windows.push_back(w);
-            if (ModSettings::isValidWindow(w)) valid++;
+            if (ModSettings::isValidWindow(w, cachedFps)) valid++;
         }
         if (validOut) *validOut = valid;
         return valid > 0;
@@ -556,7 +647,7 @@ public:
 };
 
 // ============================================================================
-// 4. HUD (tabela po prawej stronie: 1 tick przy 240 FPS = 1 frame)
+// 4. HUD (tabela po prawej stronie + trudnosc CBF)
 // ============================================================================
 
 class CounterHUD : public CCNode {
@@ -567,11 +658,15 @@ private:
     std::vector<CCLabelBMFont*> m_countLabels;
     std::vector<CCSprite*> m_glowSprites;
     CCLabelBMFont* m_macroStatusLabel = nullptr;
+    CCLabelBMFont* m_cbfDiffLabel = nullptr;
     int m_lastHighlightedIdx = -1;
     std::string m_warn;
     std::string m_info;
     size_t m_lastExec = 0, m_lastTotal = 0;
     bool m_lastActive = true;
+
+    double m_runSumMs = 0.0;
+    size_t m_runValidCount = 0;
 
 public:
     void setWarning(const std::string& w) { m_warn = w; updateMacroStatus(m_lastExec, m_lastTotal, m_lastActive); }
@@ -592,10 +687,41 @@ public:
         return true;
     }
 
+    void updateCbfDifficultyLabel() {
+        if (!m_cbfDiffLabel) return;
+        auto& S = ModSettings::get();
+        if (!m_currentCBF) {
+            m_cbfDiffLabel->setVisible(false);
+            return;
+        }
+
+        double avgMs = 0.0;
+        double avgFrames = 0.0;
+        size_t count = 0;
+
+        if (m_runValidCount > 0) {
+            avgMs = m_runSumMs / static_cast<double>(m_runValidCount);
+            avgFrames = ModSettings::roundToHundredths(ModSettings::msToCbfFrames(avgMs));
+            count = m_runValidCount;
+        } else {
+            S.computeCbfStats(avgMs, avgFrames, count);
+        }
+
+        if (count == 0) {
+            m_cbfDiffLabel->setVisible(false);
+            return;
+        }
+
+        m_cbfDiffLabel->setVisible(true);
+        m_cbfDiffLabel->setString(fmt::format("Trudnosc CBF: {:.2f}f ({:.1f}ms)", avgFrames, avgMs).c_str());
+        m_cbfDiffLabel->setColor(ModSettings::getColorForCbfFrames(avgFrames));
+    }
+
     void rebuildLayout(bool cbfMode) {
         this->removeAllChildren();
         m_countLabels.clear();
         m_glowSprites.clear();
+        m_cbfDiffLabel = nullptr;
 
         m_currentCBF = cbfMode;
         m_tiers = cbfMode ? ModSettings::getCBFTiers() : ModSettings::getNonCBFTiers();
@@ -643,6 +769,15 @@ public:
         m_macroStatusLabel->setScale(0.55f);
         m_macroStatusLabel->setColor({180, 180, 180});
         this->addChild(m_macroStatusLabel, 3);
+
+        m_cbfDiffLabel = CCLabelBMFont::create("", "chatFont.fnt");
+        m_cbfDiffLabel->setAnchorPoint({1.f, 0.5f});
+        m_cbfDiffLabel->setPosition({0.f, bottomY - 14.f});
+        m_cbfDiffLabel->setScale(0.54f);
+        m_cbfDiffLabel->setVisible(false);
+        this->addChild(m_cbfDiffLabel, 3);
+
+        updateCbfDifficultyLabel();
     }
 
     void updateMacroStatus(size_t executed, size_t total, bool active) {
@@ -669,7 +804,12 @@ public:
     void setInfo(const std::string& i) { m_info = i; updateMacroStatus(m_lastExec, m_lastTotal, m_lastActive); }
 
     void registerAction(double w) {
-        if (m_currentCBF != ModSettings::get().cbfEnabled) rebuildLayout(ModSettings::get().cbfEnabled);
+        auto& S = ModSettings::get();
+        if (m_currentCBF != S.cbfEnabled) rebuildLayout(S.cbfEnabled);
+
+        m_runSumMs += ModSettings::ticksToMs(w, S.macro.fps);
+        m_runValidCount++;
+        updateCbfDifficultyLabel();
 
         int idx = ModSettings::matchTierIndex(w, m_currentCBF);
         if (idx < 0 || idx >= static_cast<int>(m_counts.size())) return;
@@ -708,6 +848,9 @@ public:
             if (m_glowSprites[i]) { m_glowSprites[i]->stopAllActions(); m_glowSprites[i]->setOpacity(0); }
         }
         m_lastHighlightedIdx = -1;
+        m_runSumMs = 0.0;
+        m_runValidCount = 0;
+        updateCbfDifficultyLabel();
     }
 };
 
@@ -730,7 +873,8 @@ static void playClickSound(double w, bool cbf) {
     if (!ModSettings::get().playClickSounds) return;
     auto engine = FMODAudioEngine::sharedEngine();
     if (!engine) return;
-    double val = cbf ? w : std::max(1.0, std::round(w));
+    double val = cbf ? ModSettings::windowToDisplayValue(w, ModSettings::get().macro.fps, true)
+                     : std::max(1.0, std::round(w));
     if (val <= 1.0001) engine->playEffect("crystal01.ogg", 1.15f, 1.0f, 1.0f);
     else if (val <= 2.0001) engine->playEffect("gold01.ogg", 1.05f, 1.0f, 0.90f);
     else if (val <= 4.0001) engine->playEffect("counter003.ogg", 1.30f, 1.0f, 0.70f);
@@ -763,8 +907,9 @@ static void spawnActionCircle(CCNode* parent, CCPoint pos, double w, bool cbf) {
     drawNode->drawPolygon(verts, segments, transparent, 1.1f, inner);
     container->addChild(drawNode, 1);
 
-    std::string text = cbf ? fmt::format("{:.2f}", w)
-                           : fmt::format("{}", static_cast<int>(std::max(1.0, std::round(w))));
+    double dispVal = ModSettings::windowToDisplayValue(w, ModSettings::get().macro.fps, cbf);
+    std::string text = cbf ? fmt::format("{:.2f}", dispVal)
+                           : fmt::format("{}", static_cast<int>(std::max(1.0, std::round(dispVal))));
     auto label = CCLabelBMFont::create(text.c_str(), "bigFont.fnt");
     label->setAnchorPoint({1.f, 0.5f});
     label->setPosition({-12.f, 0.f});
@@ -948,7 +1093,7 @@ public:
         auto& S = ModSettings::get();
         if (!S.hasAnalysis()) return;
         double w = S.windows[idx];
-        if (!ModSettings::isValidWindow(w)) return;
+        if (!ModSettings::isValidWindow(w, S.macro.fps)) return;
 
         if (hud) hud->registerAction(w);
         playClickSound(w, S.cbfEnabled);
@@ -1221,6 +1366,8 @@ public:
         baseFailStreak = 0;
         anyBaseOk = false;
         trialRunning = false;
+        tSkipped = false;
+        tWasDashing[0] = tWasDashing[1] = false;
         Driver::get().resetMonitor();
         t0 = std::chrono::steady_clock::now();
         if (!finished) setupAction(m);
@@ -1261,13 +1408,37 @@ private:
     int baseFailStreak = 0;
     bool anyBaseOk = false;
 
-    bool trialRunning = false, trialOk = false;
+    bool trialRunning = false, trialOk = false, tSkipped = false;
+    bool tWasDashing[2] = {false, false};
     std::vector<MacroAction> tIn;
     size_t tCur = 0;
     int tMf = 0, tEnd = 0, tWait = 0;
 
     static double msSince(std::chrono::steady_clock::time_point s) {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s).count();
+    }
+
+    static bool shouldAnalyzeRelease(PlayLayer* pl, const MacroAction& a, bool wasDashing) {
+        if (!pl) return true;
+        if (a.button != 1) return true;
+
+        PlayerObject* p = a.player2 ? pl->m_player2 : pl->m_player1;
+        if (!p) return true;
+
+        // Analizuj release tylko dla: wave (m_isDart), ship (m_isShip), robot (m_isRobot)
+        if (p->m_isDart || p->m_isShip || p->m_isRobot) return true;
+
+        // Wyjatek dla kazdego modulu: kazdy rodzaj dash orb (zielony 1704, rozowy/grawitacyjny 1751 itp.)
+        if (p->m_isDashing || wasDashing) return true;
+        if (p->m_touchingRings) {
+            CCArrayExt<GameObject*> rings = p->m_touchingRings;
+            for (auto* obj : rings) {
+                if (!obj) continue;
+                if (obj->m_objectID == 1704 || obj->m_objectID == 1751) return true;
+            }
+        }
+
+        return false;
     }
 
     void setupAction(const Macro& m) {
@@ -1283,7 +1454,7 @@ private:
             if (A[i].player2 == a.player2 && A[i].button == a.button) { highF = A[i].frame - 1; break; }
         }
 
-        capTotal = 12;
+        capTotal = std::max(12, static_cast<int>(std::round(12.0 * m.fps / 240.0)));
         int look = static_cast<int>(m.fps * 0.6);
         int nextF = (k + 1 < A.size()) ? A[k + 1].frame : a.frame + static_cast<int>(m.fps);
         endF = std::max(std::max(a.frame, nextF) + look, a.frame + capTotal + 2);
@@ -1300,7 +1471,7 @@ private:
 
     void finishAction(const Macro& m) {
         int ticks = early + late + 1;
-        windows[k] = (ticks > capTotal) ? 13.0 : static_cast<double>(ticks);
+        windows[k] = (ticks > capTotal) ? static_cast<double>(capTotal + 1) : static_cast<double>(ticks);
         nextAction(m);
     }
 
@@ -1316,6 +1487,8 @@ private:
         tEnd = endF;
         trialRunning = true;
         trialOk = false;
+        tSkipped = false;
+        tWasDashing[0] = tWasDashing[1] = false;
 
         auto& d = Driver::get();
         d.raw = true;
@@ -1352,6 +1525,15 @@ private:
     }
 
     void onResult(bool ok, const Macro& m) {
+        if (tSkipped) {
+            tSkipped = false;
+            anyBaseOk = true;
+            baseFailStreak = 0;
+            windows[k] = -1.0;
+            trialRunning = false;
+            nextAction(m);
+            return;
+        }
         switch (phase) {
             case Phase::Base:
                 if (ok) {
@@ -1397,17 +1579,38 @@ private:
 
                 while (tCur < tIn.size() && tIn[tCur].frame <= rel) {
                     const auto& a = tIn[tCur];
+                    int pIdx = a.player2 ? 1 : 0;
+
+                    if (phase == Phase::Base && tCur == k && !a.down) {
+                        if (!shouldAnalyzeRelease(pl, a, tWasDashing[pIdx])) {
+                            tSkipped = true;
+                            trialOk = true;
+                            done = true;
+                            break;
+                        }
+                    }
+
+                    if (a.button == 1 && a.down) tWasDashing[pIdx] = false;
                     pl->handleButton(a.down, a.button, !a.player2);
+                    if (a.button == 1 && a.down) {
+                        PlayerObject* p = a.player2 ? pl->m_player2 : pl->m_player1;
+                        if (p && p->m_isDashing) tWasDashing[pIdx] = true;
+                    }
                     ++tCur;
                 }
 
-                Driver::stepOnce(pl, m.fps);
-                ++tMf;
+                if (!done) {
+                    Driver::stepOnce(pl, m.fps);
+                    ++tMf;
 
-                if (d.tpsMismatch) { trialOk = false; done = true; }
-                else if (Driver::isDead(pl)) { trialOk = false; done = true; }
-                else if (pl->m_hasCompletedLevel) { trialOk = true; done = true; }
-                else if (tMf >= tEnd) { trialOk = true; done = true; }
+                    if (pl->m_player1 && pl->m_player1->m_isDashing) tWasDashing[0] = true;
+                    if (pl->m_player2 && pl->m_player2->m_isDashing) tWasDashing[1] = true;
+
+                    if (d.tpsMismatch) { trialOk = false; done = true; }
+                    else if (Driver::isDead(pl)) { trialOk = false; done = true; }
+                    else if (pl->m_hasCompletedLevel) { trialOk = true; done = true; }
+                    else if (tMf >= tEnd) { trialOk = true; done = true; }
+                }
             }
 
             if (!done && ((++iter & 31) == 0) && msSince(start) >= budgetMs) break;
@@ -1818,11 +2021,21 @@ public:
             S.windows = az.windows;
 
             size_t valid = 0;
-            for (double w : S.windows) if (ModSettings::isValidWindow(w)) valid++;
+            for (double w : S.windows) if (ModSettings::isValidWindow(w, S.macro.fps)) valid++;
 
             LevelCache::save(pl);
             Driver::get().refreshHud();
-            finishUI(valid > 0, fmt::format("Gotowe! Wykryto {} timingow (kliki + puszczenia).", valid));
+
+            double avgMs = 0.0, avgFrames = 0.0;
+            size_t statCount = 0;
+            std::string summary;
+            if (S.cbfEnabled && S.computeCbfStats(avgMs, avgFrames, statCount)) {
+                summary = fmt::format("Gotowe! Wykryto {} timingow | CBF: {:.2f} frame ({:.1f}ms)",
+                    valid, avgFrames, avgMs);
+            } else {
+                summary = fmt::format("Gotowe! Wykryto {} timingow (kliki + puszczenia).", valid);
+            }
+            finishUI(valid > 0, summary);
         }
     }
 
@@ -1989,7 +2202,7 @@ protected:
             lbl->setPosition({58.f, winSize.height - y});
             m_mainLayer->addChild(lbl);
         };
-        addToggle(m_cbfToggle, menu_selector(ModPopup::onToggleCBF), S.cbfEnabled, 116.f, "Tryb CBF (okna ulamkowe, 2 miejsca po przecinku)");
+        addToggle(m_cbfToggle, menu_selector(ModPopup::onToggleCBF), S.cbfEnabled, 116.f, "Tryb CBF (trudnosc w ms -> 240Hz frame, 0.00)");
         addToggle(m_autoPlayToggle, menu_selector(ModPopup::onToggleAutoPlay), S.autoPlayMacro, 143.f, "Odtwarzaj makro automatycznie w grze");
         addToggle(m_ringsToggle, menu_selector(ModPopup::onToggleRings), S.showWorldRings, 170.f, "Pokazuj koleczka przy klikach i puszczeniach");
         addToggle(m_soundToggle, menu_selector(ModPopup::onToggleSounds), S.playClickSounds, 197.f, "Dzwieki przy kolkach framow");
@@ -2059,7 +2272,14 @@ protected:
         size_t savedValid = 0;
         if (auto pl = PlayLayer::get()) {
             if (LevelCache::has(pl, &savedValid)) {
-                m_cacheInfoLabel->setString(fmt::format("Zapisana analiza dla tego poziomu: {} timingow", savedValid).c_str());
+                double avgMs = 0.0, avgFrames = 0.0;
+                size_t statCount = 0;
+                if (S.cbfEnabled && S.computeCbfStats(avgMs, avgFrames, statCount)) {
+                    m_cacheInfoLabel->setString(fmt::format("Analiza: {} timingow | CBF: {:.2f} frame ({:.1f}ms)",
+                        savedValid, avgFrames, avgMs).c_str());
+                } else {
+                    m_cacheInfoLabel->setString(fmt::format("Zapisana analiza dla tego poziomu: {} timingow", savedValid).c_str());
+                }
                 m_cacheInfoLabel->setColor({120, 245, 145});
             } else {
                 m_cacheInfoLabel->setString("Brak zapisanej analizy dla tego poziomu");
@@ -2162,6 +2382,7 @@ protected:
         S.cbfEnabled = !m_cbfToggle->isToggled();
         S.save();
         Driver::get().refreshHud();
+        updateLabels();
     }
 
     void onToggleAutoPlay(CCObject*) {
