@@ -17,6 +17,7 @@
 //     przeliczona proporcjonalnie do FPS makra (ticks * 60.0 / fps), wiec np.
 //     przy 240 FPS 4 ticki = 1.0, 16 tickow = 4.0 (bialy tier).
 //   * Blokada ekranow koncowych (EndLevelLayer) podczas symulacji analizy.
+//   * Obsluga trybu Dual dla swiatowych koleczek (pojawiaja sie na obu ikonach).
 //   * Cache analizy jest powiazany z hashem pliku makra.
 // ============================================================================
 
@@ -950,8 +951,24 @@ public:
 
         if (hud) hud->registerAction(w);
         playClickSound(w, S.cbfEnabled);
-        if (S.showWorldRings && worldOverlay && gl->m_player1) {
-            spawnActionCircle(worldOverlay, gl->m_player1->getPosition(), w, S.cbfEnabled);
+
+        if (S.showWorldRings && worldOverlay) {
+            bool isDual = gl->m_gameState.m_isDualMode;
+            const auto& act = S.macro.actions[idx];
+
+            if (isDual) {
+                if (gl->m_player1) {
+                    spawnActionCircle(worldOverlay, gl->m_player1->getPosition(), w, S.cbfEnabled);
+                }
+                if (gl->m_player2 && gl->m_player2->isVisible()) {
+                    spawnActionCircle(worldOverlay, gl->m_player2->getPosition(), w, S.cbfEnabled);
+                }
+            } else {
+                PlayerObject* target = (act.player2 && gl->m_player2) ? gl->m_player2 : gl->m_player1;
+                if (target) {
+                    spawnActionCircle(worldOverlay, target->getPosition(), w, S.cbfEnabled);
+                }
+            }
         }
     }
 };
