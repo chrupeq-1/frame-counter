@@ -12,8 +12,9 @@
 //     Dodatkowo JSON (gdr1 / mhr.json) i TXT.
 //   * Zachowana kolejnosc inputow z pliku (stable sort po klatce) + obsluga
 //     przyciskow platformerowych (btn 1/2/3).
-//   * Analiza: kazda proba = pelna, deterministyczna symulacja od startu
-//     poziomu, z przesunieciem JEDNEJ akcji o N tickow. Release jest
+//   * Analiza sub-tickowa (dokladnosc 0.25 frame = 1/960s = ~1.04ms):
+//     kazda proba = pelna symulacja od startu poziomu z przesunieciem JEDNEJ
+//     akcji o N cwierc-klatek (0.25, 0.50, 0.75, 1.00...). Release jest
 //     analizowany tylko dla wave, ship, robot oraz kazdego dash orba.
 //   * Tryb CBF: przelicza okno czasowe w ms na 240Hz frame'y wg skali Syzzi'ego
 //     oraz wylicza srednia trudnosc (sredni czas w ms na click -> wynik w frame
@@ -81,7 +82,7 @@ public:
     enumKeyCodes toggleKey = KEY_Insert;
 
     Macro macro;
-    std::vector<double> windows;       // rownolegle do macro.actions; <0 = brak analizy
+    std::vector<double> windows;       // w jednostkach 240Hz frame (krok 0.25f); <0 = brak analizy
     bool isAnalysisScreenOpen = false;
 
     static ModSettings& get() {
@@ -149,9 +150,9 @@ public:
         return std::round(val * 100.0) / 100.0;
     }
 
-    static double ticksToMs(double ticks, double fps) {
-        double safeFps = fps > 0.0 ? fps : 240.0;
-        return ticks * (1000.0 / safeFps);
+    // windows[] przechowuje okno w jednostkach 240Hz frame (z krokiem 0.25 frame)
+    static double frames240ToMs(double frames240) {
+        return frames240 * (1000.0 / 240.0);
     }
 
     // Przeliczenie czasu w ms na 240Hz frame'y CBF zgodnie z wytycznymi ze zdjecia:
@@ -193,28 +194,26 @@ public:
         return 12.0 + (ms - kScale[n - 1].ms) / kTick240;
     }
 
-    static double windowToDisplayValue(double rawTicks, double fps, bool cbf) {
-        if (!cbf) return rawTicks;
-        return roundToHundredths(msToCbfFrames(ticksToMs(rawTicks, fps)));
+    static double windowToDisplayValue(double wFrames240, bool cbf) {
+        if (!cbf) return std::max(1.0, std::round(wFrames240));
+        return roundToHundredths(msToCbfFrames(frames240ToMs(wFrames240)));
     }
 
-    static bool isValidWindow(double w, double fps = 240.0) {
-        if (w <= 0.0) return false;
-        double safeFps = fps > 0.0 ? fps : 240.0;
-        return ticksToMs(w, safeFps) <= 50.0001;
+    static bool isValidWindow(double wFrames240) {
+        return wFrames240 > 0.0 && wFrames240 <= 12.0001;
     }
 
     bool computeCbfStats(double& avgMsOut, double& avgFramesOut, size_t& countOut) const {
         avgMsOut = 0.0;
         avgFramesOut = 0.0;
         countOut = 0;
-        if (!hasAnalysis() || macro.fps <= 0.0) return false;
+        if (!hasAnalysis()) return false;
 
         double totalMs = 0.0;
         size_t count = 0;
         for (double w : windows) {
-            if (!isValidWindow(w, macro.fps)) continue;
-            totalMs += ticksToMs(w, macro.fps);
+            if (!isValidWindow(w)) continue;
+            totalMs += frames240ToMs(w);
             ++count;
         }
         if (count == 0) return false;
@@ -227,8 +226,7 @@ public:
 
     static int matchTierIndex(double w, bool cbf) {
         auto tiers = cbf ? getCBFTiers() : getNonCBFTiers();
-        double val = cbf ? windowToDisplayValue(w, get().macro.fps, true)
-                         : std::max(1.0, std::round(w));
+        double val = windowToDisplayValue(w, cbf);
         if (val > 12.0 || val <= 0.0) return -1;
         for (int i = 0; i < static_cast<int>(tiers.size()); ++i) {
             if (val >= tiers[i].minInclusive && val <= tiers[i].maxInclusive) return i;
@@ -572,7 +570,7 @@ public:
     }
 
     static std::string filePath() {
-        return (Mod::get()->getSaveDir() / "fwc_cache_v7.json").string();
+        return (Mod::get()->getSaveDir() / "fwc_cache_v8.json").string();
     }
 
     static matjson::Value loadRoot() {
@@ -626,12 +624,11 @@ public:
         auto arr = std::move(arrRes).unwrap();
         if (arr.size() != S.macro.actions.size()) return false;
 
-        double cachedFps = e["fps"].asDouble().unwrapOr(S.macro.fps);
         size_t valid = 0;
         for (const auto& item : arr) {
             double w = item.asDouble().unwrapOr(-1.0);
             S.windows.push_back(w);
-            if (ModSettings::isValidWindow(w, cachedFps)) valid++;
+            if (ModSettings::isValidWindow(w)) valid++;
         }
         if (validOut) *validOut = valid;
         return valid > 0;
@@ -807,7 +804,7 @@ public:
         auto& S = ModSettings::get();
         if (m_currentCBF != S.cbfEnabled) rebuildLayout(S.cbfEnabled);
 
-        m_runSumMs += ModSettings::ticksToMs(w, S.macro.fps);
+        m_runSumMs += ModSettings::frames240ToMs(w);
         m_runValidCount++;
         updateCbfDifficultyLabel();
 
@@ -873,8 +870,7 @@ static void playClickSound(double w, bool cbf) {
     if (!ModSettings::get().playClickSounds) return;
     auto engine = FMODAudioEngine::sharedEngine();
     if (!engine) return;
-    double val = cbf ? ModSettings::windowToDisplayValue(w, ModSettings::get().macro.fps, true)
-                     : std::max(1.0, std::round(w));
+    double val = ModSettings::windowToDisplayValue(w, cbf);
     if (val <= 1.0001) engine->playEffect("crystal01.ogg", 1.15f, 1.0f, 1.0f);
     else if (val <= 2.0001) engine->playEffect("gold01.ogg", 1.05f, 1.0f, 0.90f);
     else if (val <= 4.0001) engine->playEffect("counter003.ogg", 1.30f, 1.0f, 0.70f);
@@ -907,7 +903,7 @@ static void spawnActionCircle(CCNode* parent, CCPoint pos, double w, bool cbf) {
     drawNode->drawPolygon(verts, segments, transparent, 1.1f, inner);
     container->addChild(drawNode, 1);
 
-    double dispVal = ModSettings::windowToDisplayValue(w, ModSettings::get().macro.fps, cbf);
+    double dispVal = ModSettings::windowToDisplayValue(w, cbf);
     std::string text = cbf ? fmt::format("{:.2f}", dispVal)
                            : fmt::format("{}", static_cast<int>(std::max(1.0, std::round(dispVal))));
     auto label = CCLabelBMFont::create(text.c_str(), "bigFont.fnt");
@@ -1093,7 +1089,7 @@ public:
         auto& S = ModSettings::get();
         if (!S.hasAnalysis()) return;
         double w = S.windows[idx];
-        if (!ModSettings::isValidWindow(w, S.macro.fps)) return;
+        if (!ModSettings::isValidWindow(w)) return;
 
         if (hud) hud->registerAction(w);
         playClickSound(w, S.cbfEnabled);
@@ -1310,7 +1306,7 @@ inline OverlayNode::~OverlayNode() {
 }
 
 // ============================================================================
-// 7. ANALIZATOR OKIEN KLATEK (1 tick przy 240 FPS = 1 frame)
+// 7. ANALIZATOR OKIEN KLATEK (dokladnosc 0.25 frame = 1 cwierc-klatka 240Hz)
 // ============================================================================
 
 class AudioMute {
@@ -1343,6 +1339,9 @@ public:
 class Analyzer {
 public:
     enum class Phase { Base, Early, Late };
+
+    static constexpr int kSubDiv = 4;        // 1/4 frame'a = 0.25 frame
+    static constexpr double kSimFps = 240.0; // natywny zegar fizyki GD 2.2
 
     std::vector<double> windows;
     size_t k = 0, total = 0;
@@ -1385,8 +1384,7 @@ public:
 
             if (Driver::get().tpsMismatch) {
                 failed = true;
-                failMsg = fmt::format("Nieregularne tempo krokow gry (x{:.2f}). Sprawdz TPS bypass w MH = {}.",
-                    Driver::get().measuredRatio, static_cast<int>(std::round(m.fps)));
+                failMsg = "Nieregularne tempo krokow gry. Sprawdz TPS bypass w MH = 240.";
                 return;
             }
             if (msSince(start) >= budgetMs) return;
@@ -1402,15 +1400,29 @@ public:
     }
 
 private:
+    struct SimEvent {
+        int tick240 = 0;    // pelny tick 240Hz
+        int subQf = 0;      // 0..3 -> 0.00, 0.25, 0.50, 0.75 klatki
+        size_t origIdx = 0;
+        int button = 1;
+        bool down = true;
+        bool player2 = false;
+    };
+
     Phase phase = Phase::Base;
-    int early = 0, late = 0;
-    int lowF = 0, highF = INT_MAX, capTotal = 1, endF = 0;
+    int earlyQf = 0, lateQf = 0;
+    int64_t lowQf = 0, highQf = INT64_MAX;
+    int capTotalQf = 48; // 12.00 frame * 4 = 48 cwierc-klatek
+    int endTick = 0;
     int baseFailStreak = 0;
     bool anyBaseOk = false;
 
     bool trialRunning = false, trialOk = false, tSkipped = false;
     bool tWasDashing[2] = {false, false};
-    std::vector<MacroAction> tIn;
+    CCPoint pPosHist[2][3] = {};
+    int pHistCount[2] = {0, 0};
+
+    std::vector<SimEvent> tEvents;
     size_t tCur = 0;
     int tMf = 0, tEnd = 0, tWait = 0;
 
@@ -1418,11 +1430,17 @@ private:
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s).count();
     }
 
-    static bool shouldAnalyzeRelease(PlayLayer* pl, const MacroAction& a, bool wasDashing) {
-        if (!pl) return true;
-        if (a.button != 1) return true;
+    static int64_t actionToQuarterFrames(const MacroAction& a, double macroFps) {
+        double safeFps = macroFps > 0.0 ? macroFps : kSimFps;
+        double qf = (static_cast<double>(a.frame) / safeFps) * (kSimFps * kSubDiv);
+        return static_cast<int64_t>(std::llround(qf));
+    }
 
-        PlayerObject* p = a.player2 ? pl->m_player2 : pl->m_player1;
+    static bool shouldAnalyzeRelease(PlayLayer* pl, const SimEvent& ev, bool wasDashing) {
+        if (!pl) return true;
+        if (ev.button != 1) return true;
+
+        PlayerObject* p = ev.player2 ? pl->m_player2 : pl->m_player1;
         if (!p) return true;
 
         // Analizuj release tylko dla: wave (m_isDart), ship (m_isShip), robot (m_isRobot)
@@ -1444,23 +1462,33 @@ private:
     void setupAction(const Macro& m) {
         const auto& A = m.actions;
         const auto& a = A[k];
+        int64_t curQf = actionToQuarterFrames(a, m.fps);
 
-        lowF = 0;
-        highF = INT_MAX;
+        lowQf = 0;
+        highQf = INT64_MAX;
         for (size_t i = k; i > 0; --i) {
-            if (A[i - 1].player2 == a.player2 && A[i - 1].button == a.button) { lowF = A[i - 1].frame + 1; break; }
+            if (A[i - 1].player2 == a.player2 && A[i - 1].button == a.button) {
+                lowQf = actionToQuarterFrames(A[i - 1], m.fps) + 1;
+                break;
+            }
         }
         for (size_t i = k + 1; i < A.size(); ++i) {
-            if (A[i].player2 == a.player2 && A[i].button == a.button) { highF = A[i].frame - 1; break; }
+            if (A[i].player2 == a.player2 && A[i].button == a.button) {
+                highQf = actionToQuarterFrames(A[i], m.fps) - 1;
+                break;
+            }
         }
 
-        capTotal = std::max(12, static_cast<int>(std::round(12.0 * m.fps / 240.0)));
-        int look = static_cast<int>(m.fps * 0.6);
-        int nextF = (k + 1 < A.size()) ? A[k + 1].frame : a.frame + static_cast<int>(m.fps);
-        endF = std::max(std::max(a.frame, nextF) + look, a.frame + capTotal + 2);
+        capTotalQf = 12 * kSubDiv; // 48 cwierc-klatek = 12.00 frame
+        int curTick = static_cast<int>(curQf / kSubDiv);
+        int look = static_cast<int>(kSimFps * 0.6);
+        int nextTick = (k + 1 < A.size())
+            ? static_cast<int>(actionToQuarterFrames(A[k + 1], m.fps) / kSubDiv)
+            : curTick + static_cast<int>(kSimFps);
+        endTick = std::max(std::max(curTick, nextTick) + look, curTick + 14);
 
         phase = Phase::Base;
-        early = late = 0;
+        earlyQf = lateQf = 0;
     }
 
     void nextAction(const Macro& m) {
@@ -1470,25 +1498,45 @@ private:
     }
 
     void finishAction(const Macro& m) {
-        int ticks = early + late + 1;
-        windows[k] = (ticks > capTotal) ? static_cast<double>(capTotal + 1) : static_cast<double>(ticks);
+        int totalQf = earlyQf + lateQf + 1;
+        windows[k] = (totalQf > capTotalQf) ? 13.0 : (static_cast<double>(totalQf) * 0.25);
         nextAction(m);
     }
 
-    void startTrial(PlayLayer* pl, const Macro& m, int shift) {
-        tIn = m.actions;
-        tIn[k].frame = std::max(0, tIn[k].frame + shift);
-        std::stable_sort(tIn.begin(), tIn.end(),
-            [](const MacroAction& a, const MacroAction& b) { return a.frame < b.frame; });
+    void startTrial(PlayLayer* pl, const Macro& m, int shiftQf) {
+        const auto& A = m.actions;
+        tEvents.clear();
+        tEvents.reserve(A.size());
+
+        for (size_t i = 0; i < A.size(); ++i) {
+            int64_t qf = actionToQuarterFrames(A[i], m.fps);
+            if (i == k) qf = std::max<int64_t>(0, qf + shiftQf);
+
+            SimEvent ev;
+            ev.tick240 = static_cast<int>(qf / kSubDiv);
+            ev.subQf = static_cast<int>(qf % kSubDiv);
+            ev.origIdx = i;
+            ev.button = A[i].button;
+            ev.down = A[i].down;
+            ev.player2 = A[i].player2;
+            tEvents.push_back(ev);
+        }
+
+        std::stable_sort(tEvents.begin(), tEvents.end(),
+            [](const SimEvent& a, const SimEvent& b) {
+                if (a.tick240 != b.tick240) return a.tick240 < b.tick240;
+                return a.subQf < b.subQf;
+            });
 
         tCur = 0;
         tMf = 0;
         tWait = 0;
-        tEnd = endF;
+        tEnd = endTick;
         trialRunning = true;
         trialOk = false;
         tSkipped = false;
         tWasDashing[0] = tWasDashing[1] = false;
+        pHistCount[0] = pHistCount[1] = 0;
 
         auto& d = Driver::get();
         d.raw = true;
@@ -1498,26 +1546,29 @@ private:
     }
 
     void startNextTrial(PlayLayer* pl, const Macro& m) {
-        const auto& a = m.actions[k];
+        int64_t baseQf = actionToQuarterFrames(m.actions[k], m.fps);
         while (true) {
             switch (phase) {
                 case Phase::Base:
                     startTrial(pl, m, 0);
                     return;
                 case Phase::Early: {
-                    int f = a.frame - (early + 1);
-                    if (f < lowF || f < 0 || early + late + 1 > capTotal) { phase = Phase::Late; continue; }
-                    startTrial(pl, m, -(early + 1));
+                    int64_t qf = baseQf - (earlyQf + 1);
+                    if (qf < lowQf || qf < 0 || earlyQf + lateQf + 1 > capTotalQf) {
+                        phase = Phase::Late;
+                        continue;
+                    }
+                    startTrial(pl, m, -(earlyQf + 1));
                     return;
                 }
                 case Phase::Late: {
-                    int f = a.frame + (late + 1);
-                    if (f > highF || early + late + 1 > capTotal) {
+                    int64_t qf = baseQf + (lateQf + 1);
+                    if (qf > highQf || earlyQf + lateQf + 1 > capTotalQf) {
                         finishAction(m);
                         if (finished) return;
                         continue;
                     }
-                    startTrial(pl, m, late + 1);
+                    startTrial(pl, m, lateQf + 1);
                     return;
                 }
             }
@@ -1552,15 +1603,31 @@ private:
                 }
                 break;
             case Phase::Early:
-                if (ok) { ++early; if (early + late + 1 > capTotal) finishAction(m); }
-                else phase = Phase::Late;
+                if (ok) {
+                    ++earlyQf;
+                    if (earlyQf + lateQf + 1 > capTotalQf) finishAction(m);
+                } else {
+                    phase = Phase::Late;
+                }
                 break;
             case Phase::Late:
-                if (ok) { ++late; if (early + late + 1 > capTotal) finishAction(m); }
-                else finishAction(m);
+                if (ok) {
+                    ++lateQf;
+                    if (earlyQf + lateQf + 1 > capTotalQf) finishAction(m);
+                } else {
+                    finishAction(m);
+                }
                 break;
         }
         trialRunning = false;
+    }
+
+    void recordPlayerPos(PlayerObject* p, int idx) {
+        if (!p) return;
+        pPosHist[idx][2] = pPosHist[idx][1];
+        pPosHist[idx][1] = pPosHist[idx][0];
+        pPosHist[idx][0] = p->getPosition();
+        pHistCount[idx]++;
     }
 
     bool runTrial(PlayLayer* pl, const Macro& m, double budgetMs) {
@@ -1572,17 +1639,30 @@ private:
         int iter = 0;
         while (!done) {
             if (!pl->m_started) {
-                pl->update(static_cast<float>(1.0 / m.fps));
+                pl->update(static_cast<float>(1.0 / kSimFps));
                 if (++tWait > 4000) { trialOk = false; done = true; }
             } else {
                 int rel = tMf;
 
-                while (tCur < tIn.size() && tIn[tCur].frame <= rel) {
-                    const auto& a = tIn[tCur];
-                    int pIdx = a.player2 ? 1 : 0;
+                recordPlayerPos(pl->m_player1, 0);
+                recordPlayerPos(pl->m_player2, 1);
 
-                    if (phase == Phase::Base && tCur == k && !a.down) {
-                        if (!shouldAnalyzeRelease(pl, a, tWasDashing[pIdx])) {
+                struct SubStepPost {
+                    bool active = false;
+                    double alpha = 0.0;
+                    CCPoint posClick = {0.f, 0.f};
+                    double vyClick = 0.0;
+                    bool wasOnGround = false;
+                    bool wasUpsideDown = false;
+                };
+                SubStepPost postFix[2];
+
+                while (tCur < tEvents.size() && tEvents[tCur].tick240 <= rel) {
+                    const auto& ev = tEvents[tCur];
+                    int pIdx = ev.player2 ? 1 : 0;
+
+                    if (phase == Phase::Base && ev.origIdx == k && !ev.down) {
+                        if (!shouldAnalyzeRelease(pl, ev, tWasDashing[pIdx])) {
                             tSkipped = true;
                             trialOk = true;
                             done = true;
@@ -1590,18 +1670,71 @@ private:
                         }
                     }
 
-                    if (a.button == 1 && a.down) tWasDashing[pIdx] = false;
-                    pl->handleButton(a.down, a.button, !a.player2);
-                    if (a.button == 1 && a.down) {
-                        PlayerObject* p = a.player2 ? pl->m_player2 : pl->m_player1;
-                        if (p && p->m_isDashing) tWasDashing[pIdx] = true;
+                    PlayerObject* p = ev.player2 ? pl->m_player2 : pl->m_player1;
+
+                    // Jesli akcja ma przesuniecie cwierc-klatkowe (0.25, 0.50, 0.75),
+                    // przesuwamy gracza do dokladnej pozycji przed kliknieciem.
+                    if (ev.origIdx == k && ev.subQf > 0 && p && pHistCount[pIdx] >= 3 && !postFix[pIdx].active) {
+                        double alpha = static_cast<double>(ev.subQf) * 0.25;
+                        CCPoint pos0 = pPosHist[pIdx][0];
+                        double dxPrev = pos0.x - pPosHist[pIdx][1].x;
+                        double dyPrev = pos0.y - pPosHist[pIdx][1].y;
+                        double dyPrev2 = pPosHist[pIdx][1].y - pPosHist[pIdx][2].y;
+                        double ddy = dyPrev - dyPrev2;
+
+                        double dxPre = alpha * dxPrev;
+                        double dyPre = alpha * dyPrev + 0.5 * alpha * (1.0 + alpha) * ddy;
+
+                        p->setPosition({
+                            static_cast<float>(pos0.x + dxPre),
+                            static_cast<float>(pos0.y + dyPre)
+                        });
+
+                        postFix[pIdx].active = true;
+                        postFix[pIdx].alpha = alpha;
+                        postFix[pIdx].wasOnGround = p->m_isOnGround;
+                        postFix[pIdx].wasUpsideDown = p->m_isUpsideDown;
                     }
+
+                    if (ev.button == 1 && ev.down) tWasDashing[pIdx] = false;
+                    pl->handleButton(ev.down, ev.button, !ev.player2);
+                    if (ev.button == 1 && ev.down && p && p->m_isDashing) {
+                        tWasDashing[pIdx] = true;
+                    }
+
+                    if (postFix[pIdx].active && ev.origIdx == k && p) {
+                        postFix[pIdx].posClick = p->getPosition();
+                        postFix[pIdx].vyClick = p->m_yVelocity;
+                    }
+
                     ++tCur;
                 }
 
                 if (!done) {
-                    Driver::stepOnce(pl, m.fps);
+                    Driver::stepOnce(pl, kSimFps);
                     ++tMf;
+
+                    // Po pelnym kroku fizyki przycinamy ruch po kliknieciu do (1 - alpha) klatki
+                    for (int pIdx = 0; pIdx < 2; ++pIdx) {
+                        if (!postFix[pIdx].active) continue;
+                        PlayerObject* p = (pIdx == 0) ? pl->m_player1 : pl->m_player2;
+                        if (!p || p->m_isDead) continue;
+
+                        CCPoint posAfter = p->getPosition();
+                        double dyPost = posAfter.y - postFix[pIdx].posClick.y;
+                        bool landed = !postFix[pIdx].wasOnGround && p->m_isOnGround;
+                        bool teleported = std::abs(dyPost) > 45.0;
+
+                        if (!landed && !teleported) {
+                            double alpha = postFix[pIdx].alpha;
+                            double rem = 1.0 - alpha;
+                            double dvyPost = p->m_yVelocity - postFix[pIdx].vyClick;
+                            double dyRem = rem * dyPost - 0.5 * alpha * rem * dvyPost * (1.0 / kSimFps);
+
+                            p->setPositionY(static_cast<float>(postFix[pIdx].posClick.y + dyRem));
+                            p->m_yVelocity = postFix[pIdx].vyClick + rem * dvyPost;
+                        }
+                    }
 
                     if (pl->m_player1 && pl->m_player1->m_isDashing) tWasDashing[0] = true;
                     if (pl->m_player2 && pl->m_player2->m_isDashing) tWasDashing[1] = true;
@@ -1841,8 +1974,8 @@ public:
         frame->setPosition({cx, cy});
         this->m_mainLayer->addChild(frame, 1);
 
-        m_titleLabel = CCLabelBMFont::create("Analiza klikow i puszczen...", "goldFont.fnt");
-        m_titleLabel->setScale(0.78f);
+        m_titleLabel = CCLabelBMFont::create("Analiza klikow i puszczen (0.25f)...", "goldFont.fnt");
+        m_titleLabel->setScale(0.74f);
         m_titleLabel->setPosition({cx, cy + 84.f});
         this->m_mainLayer->addChild(m_titleLabel, 2);
 
@@ -2007,7 +2140,7 @@ public:
             return;
         }
 
-        az.pump(pl, S.macro, 10.0);
+        az.pump(pl, S.macro, 12.0);
         updateProgressUI();
 
         if (az.failed) {
@@ -2021,7 +2154,7 @@ public:
             S.windows = az.windows;
 
             size_t valid = 0;
-            for (double w : S.windows) if (ModSettings::isValidWindow(w, S.macro.fps)) valid++;
+            for (double w : S.windows) if (ModSettings::isValidWindow(w)) valid++;
 
             LevelCache::save(pl);
             Driver::get().refreshHud();
@@ -2202,7 +2335,7 @@ protected:
             lbl->setPosition({58.f, winSize.height - y});
             m_mainLayer->addChild(lbl);
         };
-        addToggle(m_cbfToggle, menu_selector(ModPopup::onToggleCBF), S.cbfEnabled, 116.f, "Tryb CBF (trudnosc w ms -> 240Hz frame, 0.00)");
+        addToggle(m_cbfToggle, menu_selector(ModPopup::onToggleCBF), S.cbfEnabled, 116.f, "Tryb CBF (dokladnosc 0.25f, trudnosc 0.00)");
         addToggle(m_autoPlayToggle, menu_selector(ModPopup::onToggleAutoPlay), S.autoPlayMacro, 143.f, "Odtwarzaj makro automatycznie w grze");
         addToggle(m_ringsToggle, menu_selector(ModPopup::onToggleRings), S.showWorldRings, 170.f, "Pokazuj koleczka przy klikach i puszczeniach");
         addToggle(m_soundToggle, menu_selector(ModPopup::onToggleSounds), S.playClickSounds, 197.f, "Dzwieki przy kolkach framow");
