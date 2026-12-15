@@ -1,27 +1,5 @@
 // ============================================================================
-//  Frame Window Counter - przepisany od zera
-//
-//  Najwazniejsze zmiany wzgledem starej wersji:
-//   * Odtwarzanie i analiza sa sterowane LICZNIKIEM KLATEK GRY
-//     (m_gameState.m_currentProgress), a nie wlasnym zegarem. Dzieki temu
-//     input trafia dokladnie w ta klatke, w ktora zostal nagrany.
-//   * Kazdy krok fizyki jest weryfikowany (czy gra faktycznie zrobila 1 krok),
-//     wiec nie "gubi" ani nie dubluje klatek.
-//   * Wlasny parser GDR2 (Mega Hack) zgodny ze specyfikacja i ZWERYFIKOWANY na
-//     prawdziwym pliku .gdr2 - zero zgadywania, zero zewnetrznych bibliotek.
-//     Dodatkowo JSON (gdr1 / mhr.json) i TXT.
-//   * Zachowana kolejnosc inputow z pliku (stable sort po klatce) + obsluga
-//     przyciskow platformerowych (btn 1/2/3).
-//   * Analiza sub-tickowa (dokladnosc 0.05 frame = 1/4800s = ~0.21ms):
-//     wyszukiwanie binarne co 0.05 frame'a dla kazdego klikniecia (np. 0.05,
-//     0.25, 1.55 frame). Release jest analizowany tylko dla wave, ship, robot
-//     oraz kazdego dash orba.
-//   * Tryb CBF: kazdy klik ma dokladnosc 0.05 frame'a, a srednia trudnosc
-//     poziomu jest wyliczana ze sredniego czasu w ms na click (zaokraglona do
-//     czesci setnych).
-//   * Znaczniki frame'ow w swiecie maja ciemne tlo, wyrazny obrys i NIE
-//     znikaja po czasie ani po przejsciu poziomu (czyszcza sie dopiero przy
-//     resecie poziomu).
+//  Frame Window Counter
 // ============================================================================
 
 #include <Geode/Geode.hpp>
@@ -156,37 +134,26 @@ public:
         return std::round(val * 20.0) / 20.0;
     }
 
-    // windows[] przechowuje okno w jednostkach 240Hz frame (z krokiem 0.05 frame)
     static double frames240ToMs(double frames240) {
         return frames240 * (1000.0 / 240.0);
     }
 
-    // Przeliczenie sredniego czasu w ms na 240Hz frame'y CBF zgodnie ze skala Syzzi'ego:
-    //  0.0 -  4.2 ms ( 1/240s) -> 0 - 1 Frames
-    //  4.2 -  8.3 ms ( 2/240s) -> 1 - 2 Frames
-    //  8.3 - 12.5 ms ( 3/240s) -> 2 - 3 Frames
-    // 12.5 - 16.7 ms ( 4/240s) -> 3 - 4 Frames
-    // 16.7 - 20.8 ms ( 5/240s) -> 4 - 5 Frames
-    // 20.8 - 29.2 ms ( 7/240s) -> 5 - 6 Frames
-    // 29.2 - 37.5 ms ( 9/240s) -> 6 - 8 Frames
-    // 37.5 - 45.8 ms (11/240s) -> 8 - 10 Frames
-    // 45.8 - 50.0 ms (12/240s) -> 10 - 12 Frames (<=12)
     static double msToCbfFrames(double ms) {
         if (ms <= 0.0) return 0.0;
 
-        constexpr double kTick240 = 1000.0 / 240.0; // 4.1666666667 ms
+        constexpr double kTick240 = 1000.0 / 240.0;
         struct Knot { double ms; double frames; };
         constexpr Knot kScale[] = {
             { 0.0 * kTick240,  0.0 },
-            { 1.0 * kTick240,  1.0 }, // ~4.2 ms
-            { 2.0 * kTick240,  2.0 }, // ~8.3 ms
-            { 3.0 * kTick240,  3.0 }, // 12.5 ms
-            { 4.0 * kTick240,  4.0 }, // ~16.7 ms
-            { 5.0 * kTick240,  5.0 }, // ~20.8 ms
-            { 7.0 * kTick240,  6.0 }, // ~29.2 ms
-            { 9.0 * kTick240,  8.0 }, // 37.5 ms
-            {11.0 * kTick240, 10.0 }, // ~45.8 ms
-            {12.0 * kTick240, 12.0 }  // 50.0 ms
+            { 1.0 * kTick240,  1.0 },
+            { 2.0 * kTick240,  2.0 },
+            { 3.0 * kTick240,  3.0 },
+            { 4.0 * kTick240,  4.0 },
+            { 5.0 * kTick240,  5.0 },
+            { 7.0 * kTick240,  6.0 },
+            { 9.0 * kTick240,  8.0 },
+            {11.0 * kTick240, 10.0 },
+            {12.0 * kTick240, 12.0 }
         };
 
         constexpr size_t n = sizeof(kScale) / sizeof(kScale[0]);
@@ -200,8 +167,6 @@ public:
         return 12.0 + (ms - kScale[n - 1].ms) / kTick240;
     }
 
-    // W trybie CBF kazdy klik jest wyswietlany z dokladnoscia do 0.05 frame'a
-    // (np. 0.05, 0.25, 1.55 frame), a bez CBF jako calkowita liczba klatek.
     static double windowToDisplayValue(double wFrames240, bool cbf) {
         if (!cbf) return std::max(1.0, std::round(wFrames240));
         return std::max(0.05, roundToTwentieths(wFrames240));
@@ -270,12 +235,10 @@ static uint64_t fnv1a(const std::vector<uint8_t>& b) {
 }
 
 static void finalizeMacro(Macro& m) {
-    // STABLE sort: zachowuje kolejnosc z pliku dla inputow z tej samej klatki
     std::stable_sort(m.actions.begin(), m.actions.end(),
         [](const MacroAction& a, const MacroAction& b) { return a.frame < b.frame; });
 }
 
-// Odcisk faktycznej zawartosci makra (klatki, przyciski) - uwzglednia tez poprawki.
 static uint64_t macroSig(const Macro& m) {
     uint64_t h = 1469598103934665603ULL;
     auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
@@ -299,7 +262,6 @@ static bool jBool(const matjson::Value& o, const char* k, bool def) {
     return v.asInt().unwrapOr(def ? 1 : 0) != 0;
 }
 
-// ---- GDR2 (Mega Hack v9+, specyfikacja: maxnut/GDReplayFormat) ----------
 static bool gdr2TryParse(const std::vector<uint8_t>& buf, int layout, bool perInputExt,
                          double& fpsOut, std::vector<MacroAction>& out) {
     size_t p = 3;
@@ -335,10 +297,10 @@ static bool gdr2TryParse(const std::vector<uint8_t>& buf, int layout, bool perIn
     std::string tag, author, desc;
     if (!str(tag) || !str(author) || !str(desc)) return false;
 
-    if (layout == 0) { // duration = float32
+    if (layout == 0) {
         if (n - p < 4) return false;
         p += 4;
-    } else {           // duration = varint (wg README)
+    } else {
         uint64_t d = 0;
         if (!varint(d)) return false;
     }
@@ -347,7 +309,7 @@ static bool gdr2TryParse(const std::vector<uint8_t>& buf, int layout, bool perIn
     if (!varint(gameVersion)) return false;
 
     double fps = 0.0;
-    if (layout == 0) { // framerate = double (Mega Hack zapisuje big-endian)
+    if (layout == 0) {
         if (n - p < 8) return false;
         uint64_t be = 0, le = 0;
         for (int i = 0; i < 8; ++i) {
@@ -360,7 +322,7 @@ static bool gdr2TryParse(const std::vector<uint8_t>& buf, int layout, bool perIn
         std::memcpy(&dle, &le, 8);
         if (dbe >= 1.0 && dbe <= 20000.0) fps = dbe;
         else if (dle >= 1.0 && dle <= 20000.0) fps = dle;
-    } else {           // framerate = varint (wg README)
+    } else {
         uint64_t f = 0;
         if (!varint(f)) return false;
         fps = static_cast<double>(f);
@@ -394,7 +356,7 @@ static bool gdr2TryParse(const std::vector<uint8_t>& buf, int layout, bool perIn
 
     uint64_t frame = 0;
     for (uint64_t i = 0; i < inputCount; ++i) {
-        if (i == p1Count) frame = 0; // P2 liczy delty od zera
+        if (i == p1Count) frame = 0;
 
         uint64_t packed = 0;
         if (!varint(packed)) return false;
@@ -419,10 +381,10 @@ static bool gdr2TryParse(const std::vector<uint8_t>& buf, int layout, bool perIn
         frame += delta;
         a.frame = static_cast<int>(frame);
 
-        if (a.button >= 1 && a.button <= 3) actions.push_back(a); // 0 = brak przycisku
+        if (a.button >= 1 && a.button <= 3) actions.push_back(a);
     }
 
-    if (p != n) return false;          // parsowanie musi skonczyc sie DOKLADNIE na koncu pliku
+    if (p != n) return false;
     if (actions.empty()) return false;
 
     fpsOut = fps;
@@ -578,7 +540,7 @@ public:
     }
 
     static std::string filePath() {
-        return (Mod::get()->getSaveDir() / "fwc_cache_v9.json").string();
+        return (Mod::get()->getSaveDir() / "fwc_cache_v10.json").string();
     }
 
     static matjson::Value loadRoot() {
@@ -652,7 +614,7 @@ public:
 };
 
 // ============================================================================
-// 4. HUD (tabela po prawej stronie + trudnosc CBF + czytelne tlo)
+// 4. HUD (tabela po prawej stronie + trudnosc CBF, bez ciemnego tla)
 // ============================================================================
 
 class CounterHUD : public CCNode {
@@ -733,14 +695,8 @@ public:
         m_counts.assign(m_tiers.size(), 0);
         m_lastHighlightedIdx = -1;
 
-        float rowSpacing = cbfMode ? 18.0f : 21.5f;
-        float fontScale = cbfMode ? 0.48f : 0.54f;
-
-        float panelW = cbfMode ? 132.f : 112.f;
-        float panelH = static_cast<float>(m_tiers.size()) * rowSpacing + (cbfMode ? 36.f : 22.f);
-        auto bg = CCLayerColor::create({0, 0, 0, 145}, panelW, panelH);
-        bg->setPosition({-panelW + 6.f, -panelH + 10.f});
-        this->addChild(bg, 0);
+        float rowSpacing = cbfMode ? 17.5f : 21.0f;
+        float fontScale = cbfMode ? 0.45f : 0.50f;
 
         for (size_t i = 0; i < m_tiers.size(); ++i) {
             float y = -static_cast<float>(i) * rowSpacing;
@@ -748,7 +704,7 @@ public:
 
             auto nameLbl = CCLabelBMFont::create(fmt::format("{}:", tier.label).c_str(), "bigFont.fnt");
             nameLbl->setAnchorPoint({1.f, 0.5f});
-            nameLbl->setPosition({-30.f, y});
+            nameLbl->setPosition({-28.f, y});
             nameLbl->setScale(fontScale);
             nameLbl->setColor(tier.color);
             this->addChild(nameLbl, 2);
@@ -756,15 +712,15 @@ public:
             auto glow = CCSprite::createWithSpriteFrameName("shine.png");
             if (!glow) glow = CCSprite::createWithSpriteFrameName("particle_00_001.png");
             if (glow) {
-                glow->setPosition({-12.f, y});
-                glow->setScale(0.80f);
+                glow->setPosition({-11.f, y});
+                glow->setScale(0.75f);
                 glow->setOpacity(0);
                 glow->setBlendFunc({GL_SRC_ALPHA, GL_ONE});
                 this->addChild(glow, 1);
             }
 
             auto countLbl = CCLabelBMFont::create("0", "bigFont.fnt");
-            countLbl->setPosition({-12.f, y});
+            countLbl->setPosition({-11.f, y});
             countLbl->setScale(fontScale);
             countLbl->setColor(tier.color);
             this->addChild(countLbl, 3);
@@ -777,14 +733,14 @@ public:
         m_macroStatusLabel = CCLabelBMFont::create("Makro: BRAK", "chatFont.fnt");
         m_macroStatusLabel->setAnchorPoint({1.f, 0.5f});
         m_macroStatusLabel->setPosition({0.f, bottomY});
-        m_macroStatusLabel->setScale(0.58f);
-        m_macroStatusLabel->setColor({210, 210, 210});
+        m_macroStatusLabel->setScale(0.55f);
+        m_macroStatusLabel->setColor({180, 180, 180});
         this->addChild(m_macroStatusLabel, 3);
 
         m_cbfDiffLabel = CCLabelBMFont::create("", "chatFont.fnt");
         m_cbfDiffLabel->setAnchorPoint({1.f, 0.5f});
-        m_cbfDiffLabel->setPosition({0.f, bottomY - 15.f});
-        m_cbfDiffLabel->setScale(0.58f);
+        m_cbfDiffLabel->setPosition({0.f, bottomY - 14.f});
+        m_cbfDiffLabel->setScale(0.55f);
         m_cbfDiffLabel->setVisible(false);
         this->addChild(m_cbfDiffLabel, 3);
 
@@ -796,7 +752,7 @@ public:
         if (!m_macroStatusLabel) return;
         if (total == 0) {
             m_macroStatusLabel->setString("Makro: BRAK (INS)");
-            m_macroStatusLabel->setColor({210, 210, 210});
+            m_macroStatusLabel->setColor({180, 180, 180});
         } else if (!active) {
             m_macroStatusLabel->setString(fmt::format("Makro: PAUZA ({})", total).c_str());
             m_macroStatusLabel->setColor({255, 210, 100});
@@ -834,7 +790,7 @@ public:
             if (m_glowSprites[prev]) { m_glowSprites[prev]->stopAllActions(); m_glowSprites[prev]->setOpacity(0); }
         }
 
-        float baseScale = m_currentCBF ? 0.48f : 0.54f;
+        float baseScale = m_currentCBF ? 0.45f : 0.50f;
         m_countLabels[idx]->stopAllActions();
         m_countLabels[idx]->setColor({245, 255, 245});
         m_countLabels[idx]->setScale(baseScale * 1.28f);
@@ -842,9 +798,9 @@ public:
 
         if (m_glowSprites[idx]) {
             m_glowSprites[idx]->stopAllActions();
-            m_glowSprites[idx]->setOpacity(210);
-            m_glowSprites[idx]->setScale(0.90f);
-            m_glowSprites[idx]->runAction(CCScaleTo::create(0.25f, 0.76f));
+            m_glowSprites[idx]->setOpacity(195);
+            m_glowSprites[idx]->setScale(0.85f);
+            m_glowSprites[idx]->runAction(CCScaleTo::create(0.25f, 0.72f));
         }
         m_lastHighlightedIdx = idx;
     }
@@ -877,7 +833,7 @@ public:
 };
 
 // ============================================================================
-// 5. EFEKTY (dzwiek + wyrazne, trwale znaczniki frame'ow w swiecie)
+// 5. EFEKTY (dzwiek + czytelne, bezramkowe znaczniki frame'ow w swiecie)
 // ============================================================================
 
 static void playClickSound(double w, bool cbf) {
@@ -900,8 +856,8 @@ static void spawnActionCircle(CCNode* parent, CCPoint pos, double w, bool cbf) {
     container->setZOrder(500);
 
     constexpr int segments = 48;
-    constexpr float radius = 9.0f;
-    constexpr float dotRadius = 2.4f;
+    constexpr float radius = 8.5f;
+    constexpr float dotRadius = 2.0f;
     constexpr float pi = 3.14159265358979323846f;
 
     CCPoint verts[segments];
@@ -919,49 +875,37 @@ static void spawnActionCircle(CCNode* parent, CCPoint pos, double w, bool cbf) {
     ccColor4F transparent = {0.f, 0.f, 0.f, 0.f};
     ccColor4F black = {0.f, 0.f, 0.f, 1.f};
     ccColor4F inner = {color.r / 255.f, color.g / 255.f, color.b / 255.f, 1.f};
-    ccColor4F pillBg = {0.04f, 0.05f, 0.08f, 0.85f};
-    ccColor4F pillBorder = {color.r / 255.f, color.g / 255.f, color.b / 255.f, 0.90f};
-
-    // Wyrazny pierscien + kropka dokladnego miejsca klikniecia
-    drawNode->drawPolygon(verts, segments, transparent, 3.0f, black);
-    drawNode->drawPolygon(verts, segments, transparent, 1.7f, inner);
-    drawNode->drawPolygon(dotVerts, 16, inner, 0.9f, black);
+    drawNode->drawPolygon(verts, segments, transparent, 2.8f, black);
+    drawNode->drawPolygon(verts, segments, transparent, 1.6f, inner);
+    drawNode->drawPolygon(dotVerts, 16, inner, 0.8f, black);
+    container->addChild(drawNode, 1);
 
     double dispVal = ModSettings::windowToDisplayValue(w, cbf);
     std::string text = cbf ? fmt::format("{:.2f}", dispVal)
                            : fmt::format("{}", static_cast<int>(std::max(1.0, std::round(dispVal))));
 
-    float scale = 0.50f;
+    float scale = 0.48f;
+    CCPoint textPos = {-13.f, 0.f};
+
+    // Cienki 1px czarny obrys wokol samych cyfr (zero prostokatnego tla)
+    constexpr CCPoint kOffsets[4] = {{-1.f, 0.f}, {1.f, 0.f}, {0.f, -1.f}, {0.f, 1.f}};
+    for (const auto& off : kOffsets) {
+        auto outline = CCLabelBMFont::create(text.c_str(), "bigFont.fnt");
+        outline->setAnchorPoint({1.f, 0.5f});
+        outline->setPosition({textPos.x + off.x, textPos.y + off.y});
+        outline->setScale(scale);
+        outline->setColor({0, 0, 0});
+        container->addChild(outline, 2);
+    }
+
     auto label = CCLabelBMFont::create(text.c_str(), "bigFont.fnt");
     label->setAnchorPoint({1.f, 0.5f});
-    label->setPosition({-15.f, 0.f});
+    label->setPosition(textPos);
     label->setScale(scale);
     label->setColor(color);
-
-    // Ciemna plakietka pod tekstem, zeby cyfry byly idealnie czytelne na kazdym tle
-    float textW = label->getContentSize().width * scale;
-    float textH = label->getContentSize().height * scale;
-    float padX = 4.5f;
-    float padY = 2.5f;
-    CCPoint boxVerts[4] = {
-        ccp(-15.f - textW - padX, -textH * 0.5f - padY),
-        ccp(-15.f + padX,         -textH * 0.5f - padY),
-        ccp(-15.f + padX,          textH * 0.5f + padY),
-        ccp(-15.f - textW - padX,  textH * 0.5f + padY)
-    };
-    drawNode->drawPolygon(boxVerts, 4, pillBg, 0.9f, pillBorder);
-    container->addChild(drawNode, 1);
-
-    // Czarny cien pod tekstem dla maksymalnego kontrastu
-    auto shadow = CCLabelBMFont::create(text.c_str(), "bigFont.fnt");
-    shadow->setAnchorPoint({1.f, 0.5f});
-    shadow->setPosition({-13.8f, -1.1f});
-    shadow->setScale(scale);
-    shadow->setColor({0, 0, 0});
-    container->addChild(shadow, 2);
     container->addChild(label, 3);
 
-    // Znacznik zostaje na ekranie az do resetu/wyjscia z poziomu (nie znika po przejsciu)
+    // Zostaje na ekranie takze po przejsciu levela (znika dopiero po restarcie)
     container->setScale(0.75f);
     container->runAction(CCEaseBackOut::create(CCScaleTo::create(0.12f, 1.0f)));
     parent->addChild(container);
@@ -1445,7 +1389,7 @@ public:
 
 private:
     struct SimEvent {
-        int tick240 = 0;    // pelny tick 240Hz
+        int tick240 = 0;
         int subStep = 0;    // 0..19 -> 0.00, 0.05, 0.10, ..., 0.95 klatki
         size_t origIdx = 0;
         int button = 1;
@@ -1491,10 +1435,8 @@ private:
         PlayerObject* p = ev.player2 ? pl->m_player2 : pl->m_player1;
         if (!p) return true;
 
-        // Analizuj release tylko dla: wave (m_isDart), ship (m_isShip), robot (m_isRobot)
         if (p->m_isDart || p->m_isShip || p->m_isRobot) return true;
 
-        // Wyjatek dla kazdego modulu: kazdy rodzaj dash orb (zielony 1704, rozowy/grawitacyjny 1751 itp.)
         if (p->m_isDashing || wasDashing) return true;
         if (p->m_touchingRings) {
             CCArrayExt<GameObject*> rings = p->m_touchingRings;
@@ -1553,8 +1495,13 @@ private:
     }
 
     void finishAction(const Macro& m) {
-        int totalSub = earlySub + lateSub + 1;
-        windows[k] = (totalSub > capTotalSub) ? 13.0 : (static_cast<double>(totalSub) * 0.05);
+        int rawSpan = earlySub + lateSub;
+        if (rawSpan > capTotalSub) {
+            windows[k] = 13.0;
+        } else {
+            int totalSub = std::max(1, rawSpan);
+            windows[k] = static_cast<double>(totalSub) * 0.05;
+        }
         nextAction(m);
     }
 
@@ -1783,6 +1730,8 @@ private:
         auto start = std::chrono::steady_clock::now();
         d.raw = true;
 
+        constexpr double kVelToPos = 60.0 / kSimFps; // 0.25 (jednostki predkosci GD = jednostki / (1/60s))
+
         bool done = false;
         int iter = 0;
         while (!done) {
@@ -1798,11 +1747,15 @@ private:
                 struct SubStepPost {
                     bool active = false;
                     double alpha = 0.0;
+                    CCPoint posStart = {0.f, 0.f};
                     CCPoint posClick = {0.f, 0.f};
                     double vyClick = 0.0;
                     bool wasOnGround = false;
+                    bool isWave = false;
                 };
                 SubStepPost postFix[2];
+                bool hadPriorInputThisTick[2] = {false, false};
+                bool priorInputDown[2] = {false, false};
 
                 while (tCur < tEvents.size() && tEvents[tCur].tick240 <= rel) {
                     const auto& ev = tEvents[tCur];
@@ -1819,29 +1772,43 @@ private:
 
                     PlayerObject* p = ev.player2 ? pl->m_player2 : pl->m_player1;
 
-                    // Jesli akcja wypada wewnatrz klatki (0.05..0.95), przesuwamy gracza
-                    // do dokladnej pozycji i predkosci sub-tickowej przed kliknieciem.
+                    // Pozycjonowanie sub-tickowe w punkcie (x(alpha), y(alpha)) dla detekcji orbow/podloza
                     if (ev.origIdx == k && ev.subStep > 0 && p && pHistCount[pIdx] >= 3 && !postFix[pIdx].active) {
                         double alpha = static_cast<double>(ev.subStep) * 0.05;
-                        CCPoint pos0 = pPosHist[pIdx][0];
-                        double dxPrev = pos0.x - pPosHist[pIdx][1].x;
-                        double dyPrev = pos0.y - pPosHist[pIdx][1].y;
+                        CCPoint pos0 = p->getPosition();
+                        double dxPrev = pPosHist[pIdx][0].x - pPosHist[pIdx][1].x;
+                        double dyPrev = pPosHist[pIdx][0].y - pPosHist[pIdx][1].y;
                         double dyPrev2 = pPosHist[pIdx][1].y - pPosHist[pIdx][2].y;
-                        double ddy = dyPrev - dyPrev2;
 
                         double dxPre = alpha * dxPrev;
-                        double dyPre = alpha * dyPrev + 0.5 * alpha * (1.0 + alpha) * ddy;
-                        double dvyPrev = pVelHist[pIdx][0] - pVelHist[pIdx][1];
+                        double dyPre = 0.0;
+
+                        if (p->m_isDart) {
+                            double slopeSpeed = std::abs(dyPrev) > 1e-4 ? std::abs(dyPrev) : std::abs(dxPrev);
+                            double dir = hadPriorInputThisTick[pIdx]
+                                ? (priorInputDown[pIdx] ? 1.0 : -1.0)
+                                : (dyPrev >= 0.0 ? 1.0 : -1.0);
+                            if (p->m_isUpsideDown) dir = -dir;
+                            dyPre = alpha * dir * slopeSpeed;
+                        } else if (hadPriorInputThisTick[pIdx]) {
+                            dyPre = alpha * p->m_yVelocity * kVelToPos;
+                        } else {
+                            double ddy = dyPrev - dyPrev2;
+                            dyPre = alpha * dyPrev + 0.5 * alpha * (1.0 + alpha) * ddy;
+                            double dvyPrev = pVelHist[pIdx][0] - pVelHist[pIdx][1];
+                            p->m_yVelocity = pVelHist[pIdx][0] + alpha * dvyPrev;
+                        }
+
+                        postFix[pIdx].active = true;
+                        postFix[pIdx].alpha = alpha;
+                        postFix[pIdx].posStart = pos0;
+                        postFix[pIdx].wasOnGround = p->m_isOnGround;
+                        postFix[pIdx].isWave = p->m_isDart;
 
                         p->setPosition({
                             static_cast<float>(pos0.x + dxPre),
                             static_cast<float>(pos0.y + dyPre)
                         });
-                        p->m_yVelocity = pVelHist[pIdx][0] + alpha * dvyPrev;
-
-                        postFix[pIdx].active = true;
-                        postFix[pIdx].alpha = alpha;
-                        postFix[pIdx].wasOnGround = p->m_isOnGround;
                     }
 
                     if (ev.button == 1 && ev.down) tWasDashing[pIdx] = false;
@@ -1850,9 +1817,17 @@ private:
                         tWasDashing[pIdx] = true;
                     }
 
+                    if (ev.origIdx != k && ev.button == 1) {
+                        hadPriorInputThisTick[pIdx] = true;
+                        priorInputDown[pIdx] = ev.down;
+                    }
+
                     if (postFix[pIdx].active && ev.origIdx == k && p) {
                         postFix[pIdx].posClick = p->getPosition();
                         postFix[pIdx].vyClick = p->m_yVelocity;
+                        // Przywracamy X do posStart.x przed krokiem fizyki, aby stepOnce nie przesunal
+                        // gracza o (1 + alpha) klatki w przod (co powodowalo falszywe kolizje).
+                        p->setPositionX(postFix[pIdx].posStart.x);
                     }
 
                     ++tCur;
@@ -1862,29 +1837,29 @@ private:
                     Driver::stepOnce(pl, kSimFps);
                     ++tMf;
 
-                    // Po pelnym kroku fizyki przycinamy ruch po kliknieciu do (1 - alpha) klatki
+                    // Przycinamy ruch pionowy po kliknieciu do pozostalej czesci (1 - alpha) klatki
                     for (int pIdx = 0; pIdx < 2; ++pIdx) {
                         if (!postFix[pIdx].active) continue;
                         PlayerObject* p = (pIdx == 0) ? pl->m_player1 : pl->m_player2;
                         if (!p || p->m_isDead) continue;
 
                         CCPoint posAfter = p->getPosition();
-                        double dxPost = posAfter.x - postFix[pIdx].posClick.x;
                         double dyPost = posAfter.y - postFix[pIdx].posClick.y;
                         bool landed = !postFix[pIdx].wasOnGround && p->m_isOnGround;
-                        bool teleported = std::abs(dyPost) > 45.0 || std::abs(dxPost) > 45.0;
+                        bool teleported = std::abs(dyPost) > 45.0;
 
                         if (!landed && !teleported) {
                             double alpha = postFix[pIdx].alpha;
                             double rem = 1.0 - alpha;
                             double dvyPost = p->m_yVelocity - postFix[pIdx].vyClick;
-                            double dyRem = rem * dyPost - 0.5 * alpha * rem * dvyPost * (1.0 / kSimFps);
+                            double dyRem = postFix[pIdx].isWave
+                                ? (rem * dyPost)
+                                : (rem * dyPost - 0.5 * alpha * rem * dvyPost * kVelToPos);
 
-                            p->setPosition({
-                                static_cast<float>(postFix[pIdx].posClick.x + rem * dxPost),
-                                static_cast<float>(postFix[pIdx].posClick.y + dyRem)
-                            });
-                            p->m_yVelocity = postFix[pIdx].vyClick + rem * dvyPost;
+                            p->setPositionY(static_cast<float>(postFix[pIdx].posClick.y + dyRem));
+                            if (!postFix[pIdx].isWave) {
+                                p->m_yVelocity = postFix[pIdx].vyClick + rem * dvyPost;
+                            }
                         }
                     }
 
