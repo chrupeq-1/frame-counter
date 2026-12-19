@@ -826,15 +826,15 @@ public:
     CounterHUD* hud = nullptr;
     CCNode* worldOverlay = nullptr;
 
-    bool raw = false;               // true = analizator steruje gra (omija logike odtwarzania)
+    bool raw = false;               // true = krokujemy gre sami (analiza albo odtwarzanie makra)
+    bool playbackStepping = false;  // true = raw krok pochodzi z odtwarzania makra, nie z analizy
+    int stepTick = 0;               // tick makra dla aktualnie wykonywanego update()
+    int lastRel = -1;
 
-    // licznik ticków wzgledem startu poziomu
-    bool haveBase = false;
-    int baseProg = 0;
-    int lastRel = -1;               // tick ostatniego wykonanego/wykonywanego kroku
-
-    // odtwarzanie makra
-    int mf = 0;                     // liczba wykonanych krokow od startu (do auto-naprawy)
+    // odtwarzanie makra (jak w starej wersji: wlasny akumulator i licznik klatek)
+    double acc = 0.0;
+    bool needBase = true;
+    int mf = 0;                     // numer klatki makra / liczba wykonanych krokow
     size_t cursor = 0;
     int pbLastRel = -1;
     bool deathHandled = false;
@@ -845,11 +845,11 @@ public:
     std::vector<SchedInput> sched;
     size_t schedCur = 0;
 
-    // monitor TPS (czy gra liczy tyle krokow na sekunde co makro)
+    // monitor TPS - jak w starej wersji: ile krokow fizyki robi jedno update(dt = 1/fps)
     int monN = 0;
     long monSteps = 0;
-    double monSimTime = 0.0;
     double measuredRatio = 1.0;
+    int stepUnit = 1;
     bool tpsMismatch = false;
     bool tpsWarned = false;
 
@@ -868,51 +868,36 @@ public:
     }
 
     void resetMonitor() {
-        monN = 0; monSteps = 0; monSimTime = 0.0; measuredRatio = 1.0;
+        monN = 0; monSteps = 0; measuredRatio = 1.0; stepUnit = 1;
         tpsMismatch = false; tpsWarned = false;
     }
 
-    void evaluateTps(double fps) {
-        if (monN < 48 || monSimTime <= 0.0 || fps <= 0.0) return;
-        measuredRatio = static_cast<double>(monSteps) / (monSimTime * fps);
-        tpsMismatch = std::abs(measuredRatio - 1.0) > 0.08;
+    void evaluateTps() {
+        if (monN < 48) return;
+        measuredRatio = static_cast<double>(monSteps) / static_cast<double>(monN);
+        double nearest = std::max(1.0, std::round(measuredRatio));
+        stepUnit = static_cast<int>(nearest);
+        tpsMismatch = std::abs(measuredRatio - nearest) > 0.10 * nearest;
     }
 
-    // Jeden krok fizyki w trybie analizy. Inputy wstrzykuje processCommands (po ticku),
-    // wiec nie ma znaczenia, ile krokow zrobi pojedyncze update().
+    // Jeden krok makra = jedno update(1/fps). Numer klatki (stepTick) ustawia wywolujacy,
+    // a inputy wstrzykuje processCommands przy pierwszym wywolaniu w tym update.
     static int stepOnce(GJBaseGameLayer* gl, double fps) {
         auto& d = get();
         float dt = static_cast<float>(1.0 / fps);
         int before = progressOf(gl);
         gl->update(dt);
         int adv = progressOf(gl) - before;
-        d.monSimTime += dt;
-
-        for (int tries = 0; adv == 0 && tries < 6 && !d.tpsMismatch; ++tries) {
-            float retryDt = dt * 0.01f;
-            gl->update(retryDt);
-            d.monSimTime += retryDt;
-            adv = progressOf(gl) - before;
-        }
 
         d.monN++;
         d.monSteps += adv;
-        if (d.monN >= 48 && (d.monN % 16) == 0) d.evaluateTps(fps);
-        return adv;
-    }
+        if (d.monN >= 48 && (d.monN % 16) == 0) d.evaluateTps();
 
-    // Monitor TPS przy normalnej grze (odtwarzanie makra w czasie rzeczywistym)
-    void trackPlaybackTps(double dt, int adv, double fps) {
-        if (dt <= 0.0 || dt > 0.25) return;
-        monSimTime += dt;
-        monSteps += adv;
-        if (monSimTime >= 3.0) {
-            double ratio = static_cast<double>(monSteps) / (monSimTime * fps);
-            measuredRatio = ratio;
-            tpsMismatch = std::abs(ratio - 1.0) > 0.12;
-            monSimTime = 0.0;
-            monSteps = 0;
+        for (int tries = 0; adv == 0 && tries < 4 && !d.tpsMismatch; ++tries) {
+            gl->update(dt * 0.01f);
+            adv = progressOf(gl) - before;
         }
+        return adv;
     }
 
     void releaseAll(GJBaseGameLayer* gl) {
@@ -924,11 +909,12 @@ public:
     }
 
     void resetState() {
+        acc = 0.0;
+        needBase = true;
         mf = 0;
         cursor = 0;
         pbLastRel = -1;
-        haveBase = false;
-        baseProg = 0;
+        stepTick = 0;
         lastRel = -1;
         deathHandled = false;
         completionHandled = false;
@@ -957,26 +943,20 @@ public:
         }
     }
 
-    // Wywolywane z processCommands tuz PRZED krokiem fizyki.
+    // Wywolywane z processCommands tuz PRZED krokiem fizyki (tylko gdy sami krokujemy gre).
+    // Tick pochodzi z stepTick (numer klatki makra), wiec nie zalezy od m_currentProgress.
     void beforeStep(GJBaseGameLayer* gl) {
+        bool trialMode = raw && trialActive && !playbackStepping;
+        if (!trialMode && !playbackStepping) return;
+
         auto pl = PlayLayer::get();
         if (!pl || static_cast<GJBaseGameLayer*>(pl) != gl) return;
         if (!gl->m_started || isDead(gl) || pl->m_hasCompletedLevel) return;
 
-        auto& S = ModSettings::get();
-        if (raw) {
-            if (!trialActive) return;
-        } else {
-            if (!activeFor(pl) || S.isAnalysisScreenOpen || !S.autoPlayMacro || S.macro.empty()) return;
-        }
-
-        int prog = progressOf(gl);
-        if (!haveBase) { haveBase = true; baseProg = prog; }
-        int rel = prog - baseProg;
-        if (rel < 0) { baseProg = prog; rel = 0; }
+        int rel = stepTick;
         lastRel = rel;
 
-        if (raw) {
+        if (trialMode) {
             while (schedCur < sched.size() && sched[schedCur].tick <= rel) {
                 const auto& ev = sched[schedCur];
                 analyzerOnEvent(gl, ev, false);
@@ -987,6 +967,7 @@ public:
             return;
         }
 
+        auto& S = ModSettings::get();
         auto& A = S.macro.actions;
         size_t cursorBefore = cursor;
 
@@ -1003,7 +984,6 @@ public:
             onActionPlayed(gl, cursor);
             ++cursor;
         }
-        mf = rel + 1;
         if (hud && cursor != cursorBefore) hud->updateMacroStatus(cursor, A.size(), true);
     }
 
@@ -1427,7 +1407,7 @@ private:
 
     bool trialRunning = false, trialOk = false, tSkipped = false;
     bool tWasDashing[2] = {false, false};
-    int tWait = 0, tConv = 0, tDiffTick = 0, tEnd = 0;
+    int tWait = 0, tConv = 0, tDiffTick = 0, tEnd = 0, tMf = 0;
     std::vector<Snap> baseSnaps;
 
     static double msSince(std::chrono::steady_clock::time_point s) {
@@ -1522,9 +1502,9 @@ private:
         std::stable_sort(d.sched.begin(), d.sched.end(),
             [](const SchedInput& a, const SchedInput& b) { return a.tick < b.tick; });
         d.schedCur = 0;
-        d.haveBase = false;
         d.lastRel = -1;
 
+        tMf = 0;
         tWait = 0;
         tConv = 0;
         tDiffTick = origTick + std::max(0, shift);
@@ -1627,8 +1607,10 @@ private:
                 pl->update(idleDt);
                 if (++tWait > 4000) { trialOk = false; done = true; }
             } else {
+                d.stepTick = tMf;
                 Driver::stepOnce(pl, m.fps);
-                int rel = d.lastRel;
+                int rel = tMf;
+                ++tMf;
 
                 if (pl->m_player1 && pl->m_player1->m_isDashing) tWasDashing[0] = true;
                 if (pl->m_player2 && pl->m_player2->m_isDashing) tWasDashing[1] = true;
@@ -1711,16 +1693,31 @@ class $modify(FWCBaseGameLayer, GJBaseGameLayer) {
             return;
         }
 
-        int before = Driver::progressOf(this);
-        GJBaseGameLayer::update(dt);
-        int adv = Driver::progressOf(this) - before;
-        d.trackPlaybackTps(static_cast<double>(dt), adv, S.macro.fps);
+        const double stepDt = 1.0 / S.macro.fps;
+        d.acc += std::min(static_cast<double>(dt), 0.1);
+
+        int guard = 0;
+        while (d.acc >= stepDt - 1e-9 && guard++ < 64) {
+            if (d.needBase) { d.mf = 0; d.needBase = false; }
+
+            d.stepTick = d.mf;
+            d.raw = true;
+            d.playbackStepping = true;
+            Driver::stepOnce(this, S.macro.fps);
+            d.playbackStepping = false;
+            d.raw = false;
+            d.mf++;
+
+            d.acc -= stepDt;
+
+            if (Driver::isDead(this) || pl->m_hasCompletedLevel) break;
+        }
 
         if (d.tpsMismatch && !d.tpsWarned) {
             d.tpsWarned = true;
             int macroTps = static_cast<int>(std::round(S.macro.fps));
             std::string msg = fmt::format(
-                "Gra liczy inna liczbe krokow niz makro (x{:.2f} wzgledem {} TPS). Ustaw TPS bypass w Mega Hack na {} i wylacz mody zmieniajace fizyke.",
+                "Nieregularne tempo krokow gry (x{:.2f} wzgledem makra {} FPS). Sprawdz TPS bypass w Mega Hack ({}) i wylacz mody zmieniajace fizyke.",
                 d.measuredRatio, macroTps, macroTps);
             if (d.hud) d.hud->setWarning("TPS?");
             Notification::create(msg, NotificationIcon::Warning, 6.f)->show();
