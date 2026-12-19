@@ -1,5 +1,19 @@
 // ============================================================================
 //  Frame Window Counter
+//
+//  Zmiany w tej wersji (liczenie okien klatek):
+//   - Inputy (makro i analiza) sa wstrzykiwane w GJBaseGameLayer::processCommands,
+//     czyli dokladnie przed kazdym krokiem fizyki, na podstawie licznika
+//     m_currentProgress. Nie zalezy to juz od tego, ile krokow zrobi jedno
+//     update() (to powodowalo "desync" i przesuniecia o 1 klatke).
+//   - Okno = liczba KOLEJNYCH calkowitych klatek (w tym oryginalnej), w ktorych
+//     klikniecie nadal przechodzi (wczesniej liczono tylko przesuniecia, czyli
+//     o 1 za malo, plus fizyczne hacki sub-klatkowe, ktore dawaly bzdury).
+//   - Sukces proby = poziom ukonczony ALBO stan graczy zbiegl sie z bazowym
+//     przejsciem (wtedy reszta makra jest identyczna) ALBO przezyto dluzszy
+//     horyzont (kilka kolejnych akcji).
+//   - Ship pomijany. CBF usuniety.
+//   - Okna > 12 klatek sa przycinane do 12 (nie sa juz wyrzucane).
 // ============================================================================
 
 #include <Geode/Geode.hpp>
@@ -16,6 +30,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -50,9 +65,17 @@ struct TierDefinition {
     ccColor3B color;
 };
 
+// Pojedynczy input zaplanowany na konkretny tick (uzywane w probach analizy)
+struct SchedInput {
+    int tick = 0;
+    int button = 1;
+    bool down = true;
+    bool player2 = false;
+    size_t origIdx = 0;
+};
+
 class ModSettings {
 public:
-    bool cbfEnabled = true;
     double macroFPS = 240.0;
     bool autoPlayMacro = true;
     bool showWorldRings = true;
@@ -62,7 +85,7 @@ public:
     enumKeyCodes toggleKey = KEY_Insert;
 
     Macro macro;
-    std::vector<double> windows;       // w jednostkach 240Hz frame (krok 0.05f); <0 = brak analizy
+    std::vector<double> windows;       // w klatkach 240Hz; <=0 = brak analizy tej akcji
     bool isAnalysisScreenOpen = false;
 
     static ModSettings& get() {
@@ -76,7 +99,6 @@ public:
 
     void loadFromSaved() {
         auto mod = Mod::get();
-        cbfEnabled = mod->getSavedValue<bool>("cbf-enabled", true);
         macroFPS = mod->getSavedValue<double>("macro-fps", 240.0);
         autoPlayMacro = mod->getSavedValue<bool>("auto-play", true);
         showWorldRings = mod->getSavedValue<bool>("show-rings", true);
@@ -90,7 +112,6 @@ public:
 
     void save() {
         auto mod = Mod::get();
-        mod->setSavedValue("cbf-enabled", cbfEnabled);
         mod->setSavedValue("macro-fps", macroFPS);
         mod->setSavedValue("auto-play", autoPlayMacro);
         mod->setSavedValue("show-rings", showWorldRings);
@@ -100,21 +121,7 @@ public:
         mod->setSavedValue("toggle-key", static_cast<int>(toggleKey));
     }
 
-    static std::vector<TierDefinition> getCBFTiers() {
-        return {
-            {"<=12", 10.0001, 12.00, {185, 130, 255}},
-            {"8-10",  8.0001, 10.00, {135, 145, 255}},
-            {"6-8",   6.0001,  8.00, {115, 180, 255}},
-            {"5-6",   5.0001,  6.00, {110, 240, 255}},
-            {"4-5",   4.0001,  5.00, {115, 245, 130}},
-            {"3-4",   3.0001,  4.00, {255, 245, 105}},
-            {"2-3",   2.0001,  3.00, {255, 175,  65}},
-            {"1-2",   1.0001,  2.00, {255, 100,  75}},
-            {"0-1",   0.0000,  1.00, {255,  95, 125}}
-        };
-    }
-
-    static std::vector<TierDefinition> getNonCBFTiers() {
+    static std::vector<TierDefinition> getTiers() {
         return {
             {"<=12", 9.0, 12.0, {135, 145, 255}},
             {"7-8",  7.0,  8.0, {115, 180, 255}},
@@ -126,100 +133,28 @@ public:
         };
     }
 
-    static double roundToHundredths(double val) {
-        return std::round(val * 100.0) / 100.0;
+    static double windowToDisplayValue(double w) {
+        return std::max(1.0, std::round(w));
     }
 
-    static double roundToTwentieths(double val) {
-        return std::round(val * 20.0) / 20.0;
+    static bool isValidWindow(double w) {
+        return w > 0.0 && w <= 12.0001;
     }
 
-    static double frames240ToMs(double frames240) {
-        return frames240 * (1000.0 / 240.0);
-    }
-
-    static double msToCbfFrames(double ms) {
-        if (ms <= 0.0) return 0.0;
-
-        constexpr double kTick240 = 1000.0 / 240.0;
-        struct Knot { double ms; double frames; };
-        constexpr Knot kScale[] = {
-            { 0.0 * kTick240,  0.0 },
-            { 1.0 * kTick240,  1.0 },
-            { 2.0 * kTick240,  2.0 },
-            { 3.0 * kTick240,  3.0 },
-            { 4.0 * kTick240,  4.0 },
-            { 5.0 * kTick240,  5.0 },
-            { 7.0 * kTick240,  6.0 },
-            { 9.0 * kTick240,  8.0 },
-            {11.0 * kTick240, 10.0 },
-            {12.0 * kTick240, 12.0 }
-        };
-
-        constexpr size_t n = sizeof(kScale) / sizeof(kScale[0]);
-        for (size_t i = 0; i + 1 < n; ++i) {
-            if (ms <= kScale[i + 1].ms + 1e-9) {
-                double spanMs = kScale[i + 1].ms - kScale[i].ms;
-                double t = spanMs > 0.0 ? std::clamp((ms - kScale[i].ms) / spanMs, 0.0, 1.0) : 0.0;
-                return kScale[i].frames + t * (kScale[i + 1].frames - kScale[i].frames);
-            }
-        }
-        return 12.0 + (ms - kScale[n - 1].ms) / kTick240;
-    }
-
-    static double windowToDisplayValue(double wFrames240, bool cbf) {
-        if (!cbf) return std::max(1.0, std::round(wFrames240));
-        return std::max(0.05, roundToTwentieths(wFrames240));
-    }
-
-    static bool isValidWindow(double wFrames240) {
-        return wFrames240 > 0.0 && wFrames240 <= 12.0001;
-    }
-
-    bool computeCbfStats(double& avgMsOut, double& avgFramesOut, size_t& countOut) const {
-        avgMsOut = 0.0;
-        avgFramesOut = 0.0;
-        countOut = 0;
-        if (!hasAnalysis()) return false;
-
-        double totalMs = 0.0;
-        size_t count = 0;
-        for (double w : windows) {
-            if (!isValidWindow(w)) continue;
-            totalMs += frames240ToMs(w);
-            ++count;
-        }
-        if (count == 0) return false;
-
-        avgMsOut = totalMs / static_cast<double>(count);
-        avgFramesOut = roundToHundredths(msToCbfFrames(avgMsOut));
-        countOut = count;
-        return true;
-    }
-
-    static int matchTierIndex(double w, bool cbf) {
-        auto tiers = cbf ? getCBFTiers() : getNonCBFTiers();
-        double val = windowToDisplayValue(w, cbf);
-        if (val > 12.0001 || val <= 0.0) return -1;
+    static int matchTierIndex(double w) {
+        if (!isValidWindow(w)) return -1;
+        auto tiers = getTiers();
+        double val = windowToDisplayValue(w);
         for (int i = 0; i < static_cast<int>(tiers.size()); ++i) {
             if (val >= tiers[i].minInclusive - 1e-6 && val <= tiers[i].maxInclusive + 1e-6) return i;
         }
         return -1;
     }
 
-    static ccColor3B getColorForWindow(double w, bool cbf) {
-        auto tiers = cbf ? getCBFTiers() : getNonCBFTiers();
-        int idx = matchTierIndex(w, cbf);
+    static ccColor3B getColorForWindow(double w) {
+        auto tiers = getTiers();
+        int idx = matchTierIndex(w);
         if (idx >= 0 && idx < static_cast<int>(tiers.size())) return tiers[idx].color;
-        return {200, 200, 200};
-    }
-
-    static ccColor3B getColorForCbfFrames(double cbfFrames) {
-        auto tiers = getCBFTiers();
-        double val = std::clamp(cbfFrames, 0.0, 12.0);
-        for (const auto& t : tiers) {
-            if (val >= t.minInclusive && val <= t.maxInclusive) return t.color;
-        }
         return {200, 200, 200};
     }
 };
@@ -539,8 +474,9 @@ public:
         return fmt::format("local_{}", pl->m_level->m_levelName);
     }
 
+    // v11: nowy algorytm liczenia - stary cache (bledne wyniki) jest ignorowany
     static std::string filePath() {
-        return (Mod::get()->getSaveDir() / "fwc_cache_v10.json").string();
+        return (Mod::get()->getSaveDir() / "fwc_cache_v11.json").string();
     }
 
     static matjson::Value loadRoot() {
@@ -567,7 +503,6 @@ public:
             {"hash", fmt::format("{}", macroSig(S.macro))},
             {"count", static_cast<int>(S.macro.actions.size())},
             {"fps", S.macro.fps},
-            {"cbf", S.cbfEnabled},
             {"windows", matjson::Value(arr)}
         });
 
@@ -614,26 +549,21 @@ public:
 };
 
 // ============================================================================
-// 4. HUD (tabela po prawej stronie + trudnosc CBF, bez ciemnego tla)
+// 4. HUD (tabela po prawej stronie, bez ciemnego tla)
 // ============================================================================
 
 class CounterHUD : public CCNode {
 private:
-    bool m_currentCBF = true;
     std::vector<TierDefinition> m_tiers;
     std::vector<int> m_counts;
     std::vector<CCLabelBMFont*> m_countLabels;
     std::vector<CCSprite*> m_glowSprites;
     CCLabelBMFont* m_macroStatusLabel = nullptr;
-    CCLabelBMFont* m_cbfDiffLabel = nullptr;
     int m_lastHighlightedIdx = -1;
     std::string m_warn;
     std::string m_info;
     size_t m_lastExec = 0, m_lastTotal = 0;
     bool m_lastActive = true;
-
-    double m_runSumMs = 0.0;
-    size_t m_runValidCount = 0;
 
 public:
     void setWarning(const std::string& w) { m_warn = w; updateMacroStatus(m_lastExec, m_lastTotal, m_lastActive); }
@@ -650,53 +580,21 @@ public:
         auto winSize = CCDirector::sharedDirector()->getWinSize();
         this->setPosition({winSize.width - 14.f, winSize.height - 14.f});
         this->setZOrder(150);
-        rebuildLayout(ModSettings::get().cbfEnabled);
+        rebuildLayout();
         return true;
     }
 
-    void updateCbfDifficultyLabel() {
-        if (!m_cbfDiffLabel) return;
-        auto& S = ModSettings::get();
-        if (!m_currentCBF) {
-            m_cbfDiffLabel->setVisible(false);
-            return;
-        }
-
-        double avgMs = 0.0;
-        double avgFrames = 0.0;
-        size_t count = 0;
-
-        if (m_runValidCount > 0) {
-            avgMs = m_runSumMs / static_cast<double>(m_runValidCount);
-            avgFrames = ModSettings::roundToHundredths(ModSettings::msToCbfFrames(avgMs));
-            count = m_runValidCount;
-        } else {
-            S.computeCbfStats(avgMs, avgFrames, count);
-        }
-
-        if (count == 0) {
-            m_cbfDiffLabel->setVisible(false);
-            return;
-        }
-
-        m_cbfDiffLabel->setVisible(true);
-        m_cbfDiffLabel->setString(fmt::format("Trudnosc CBF: {:.2f}f ({:.1f}ms)", avgFrames, avgMs).c_str());
-        m_cbfDiffLabel->setColor(ModSettings::getColorForCbfFrames(avgFrames));
-    }
-
-    void rebuildLayout(bool cbfMode) {
+    void rebuildLayout() {
         this->removeAllChildren();
         m_countLabels.clear();
         m_glowSprites.clear();
-        m_cbfDiffLabel = nullptr;
 
-        m_currentCBF = cbfMode;
-        m_tiers = cbfMode ? ModSettings::getCBFTiers() : ModSettings::getNonCBFTiers();
+        m_tiers = ModSettings::getTiers();
         m_counts.assign(m_tiers.size(), 0);
         m_lastHighlightedIdx = -1;
 
-        float rowSpacing = cbfMode ? 17.5f : 21.0f;
-        float fontScale = cbfMode ? 0.45f : 0.50f;
+        float rowSpacing = 21.0f;
+        float fontScale = 0.50f;
 
         for (size_t i = 0; i < m_tiers.size(); ++i) {
             float y = -static_cast<float>(i) * rowSpacing;
@@ -736,15 +634,6 @@ public:
         m_macroStatusLabel->setScale(0.55f);
         m_macroStatusLabel->setColor({180, 180, 180});
         this->addChild(m_macroStatusLabel, 3);
-
-        m_cbfDiffLabel = CCLabelBMFont::create("", "chatFont.fnt");
-        m_cbfDiffLabel->setAnchorPoint({1.f, 0.5f});
-        m_cbfDiffLabel->setPosition({0.f, bottomY - 14.f});
-        m_cbfDiffLabel->setScale(0.55f);
-        m_cbfDiffLabel->setVisible(false);
-        this->addChild(m_cbfDiffLabel, 3);
-
-        updateCbfDifficultyLabel();
     }
 
     void updateMacroStatus(size_t executed, size_t total, bool active) {
@@ -771,14 +660,7 @@ public:
     void setInfo(const std::string& i) { m_info = i; updateMacroStatus(m_lastExec, m_lastTotal, m_lastActive); }
 
     void registerAction(double w) {
-        auto& S = ModSettings::get();
-        if (m_currentCBF != S.cbfEnabled) rebuildLayout(S.cbfEnabled);
-
-        m_runSumMs += ModSettings::frames240ToMs(w);
-        m_runValidCount++;
-        updateCbfDifficultyLabel();
-
-        int idx = ModSettings::matchTierIndex(w, m_currentCBF);
+        int idx = ModSettings::matchTierIndex(w);
         if (idx < 0 || idx >= static_cast<int>(m_counts.size())) return;
 
         m_counts[idx]++;
@@ -790,7 +672,7 @@ public:
             if (m_glowSprites[prev]) { m_glowSprites[prev]->stopAllActions(); m_glowSprites[prev]->setOpacity(0); }
         }
 
-        float baseScale = m_currentCBF ? 0.45f : 0.50f;
+        float baseScale = 0.50f;
         m_countLabels[idx]->stopAllActions();
         m_countLabels[idx]->setColor({245, 255, 245});
         m_countLabels[idx]->setScale(baseScale * 1.28f);
@@ -815,9 +697,6 @@ public:
             if (m_glowSprites[i]) { m_glowSprites[i]->stopAllActions(); m_glowSprites[i]->setOpacity(0); }
         }
         m_lastHighlightedIdx = -1;
-        m_runSumMs = 0.0;
-        m_runValidCount = 0;
-        updateCbfDifficultyLabel();
     }
 };
 
@@ -836,21 +715,21 @@ public:
 // 5. EFEKTY (dzwiek + czytelne, bezramkowe znaczniki frame'ow w swiecie)
 // ============================================================================
 
-static void playClickSound(double w, bool cbf) {
+static void playClickSound(double w) {
     if (!ModSettings::get().playClickSounds) return;
     auto engine = FMODAudioEngine::sharedEngine();
     if (!engine) return;
-    double val = ModSettings::windowToDisplayValue(w, cbf);
+    double val = ModSettings::windowToDisplayValue(w);
     if (val <= 1.0001) engine->playEffect("crystal01.ogg", 1.15f, 1.0f, 1.0f);
     else if (val <= 2.0001) engine->playEffect("gold01.ogg", 1.05f, 1.0f, 0.90f);
     else if (val <= 4.0001) engine->playEffect("counter003.ogg", 1.30f, 1.0f, 0.70f);
     else engine->playEffect("counter003.ogg", 1.00f, 1.0f, 0.40f);
 }
 
-static void spawnActionCircle(CCNode* parent, CCPoint pos, double w, bool cbf) {
+static void spawnActionCircle(CCNode* parent, CCPoint pos, double w) {
     if (!parent) return;
 
-    ccColor3B color = ModSettings::getColorForWindow(w, cbf);
+    ccColor3B color = ModSettings::getColorForWindow(w);
     auto container = CCNode::create();
     container->setPosition(pos);
     container->setZOrder(500);
@@ -880,14 +759,12 @@ static void spawnActionCircle(CCNode* parent, CCPoint pos, double w, bool cbf) {
     drawNode->drawPolygon(dotVerts, 16, inner, 0.8f, black);
     container->addChild(drawNode, 1);
 
-    double dispVal = ModSettings::windowToDisplayValue(w, cbf);
-    std::string text = cbf ? fmt::format("{:.2f}", dispVal)
-                           : fmt::format("{}", static_cast<int>(std::max(1.0, std::round(dispVal))));
+    int dispVal = static_cast<int>(ModSettings::windowToDisplayValue(w));
+    std::string text = fmt::format("{}", dispVal);
 
     float scale = 0.48f;
     CCPoint textPos = {-13.f, 0.f};
 
-    // Cienki 1px czarny obrys wokol samych cyfr (zero prostokatnego tla)
     constexpr CCPoint kOffsets[4] = {{-1.f, 0.f}, {1.f, 0.f}, {0.f, -1.f}, {0.f, 1.f}};
     for (const auto& off : kOffsets) {
         auto outline = CCLabelBMFont::create(text.c_str(), "bigFont.fnt");
@@ -905,15 +782,10 @@ static void spawnActionCircle(CCNode* parent, CCPoint pos, double w, bool cbf) {
     label->setColor(color);
     container->addChild(label, 3);
 
-    // Zostaje na ekranie takze po przejsciu levela (znika dopiero po restarcie)
     container->setScale(0.75f);
     container->runAction(CCEaseBackOut::create(CCScaleTo::create(0.12f, 1.0f)));
     parent->addChild(container);
 }
-
-// ============================================================================
-// 6. DRIVER - jedno miejsce, ktore krokuje fizyke i podaje inputy
-// ============================================================================
 
 static void spawnDeathMarker(CCNode* parent, CCPoint pos, const std::string& text) {
     if (!parent) return;
@@ -942,28 +814,44 @@ static void spawnDeathMarker(CCNode* parent, CCPoint pos, const std::string& tex
     parent->addChild(container);
 }
 
+// ============================================================================
+// 6. DRIVER - wstrzykuje inputy dokladnie przed kazdym krokiem fizyki
+// ============================================================================
+
+// Analizator (zdefiniowany nizej) dostaje powiadomienie przy kazdym inpucie proby.
+static void analyzerOnEvent(GJBaseGameLayer* gl, const SchedInput& ev, bool post);
+
 class Driver {
 public:
     CounterHUD* hud = nullptr;
     CCNode* worldOverlay = nullptr;
 
-    bool raw = false;
-    double acc = 0.0;
-    bool needBase = true;
-    int mf = 0;
+    bool raw = false;               // true = analizator steruje gra (omija logike odtwarzania)
+
+    // licznik ticków wzgledem startu poziomu
+    bool haveBase = false;
+    int baseProg = 0;
+    int lastRel = -1;               // tick ostatniego wykonanego/wykonywanego kroku
+
+    // odtwarzanie makra
+    int mf = 0;                     // liczba wykonanych krokow od startu (do auto-naprawy)
     size_t cursor = 0;
-    int lastRel = -1;
+    int pbLastRel = -1;
     bool deathHandled = false;
     bool completionHandled = false;
 
+    // proby analizy
+    bool trialActive = false;
+    std::vector<SchedInput> sched;
+    size_t schedCur = 0;
+
+    // monitor TPS (czy gra liczy tyle krokow na sekunde co makro)
     int monN = 0;
     long monSteps = 0;
+    double monSimTime = 0.0;
     double measuredRatio = 1.0;
-    int stepUnit = 1;
-    int monAnom = 0;
     bool tpsMismatch = false;
     bool tpsWarned = false;
-    bool anomWarned = false;
 
     static Driver& get() {
         static Driver d;
@@ -980,36 +868,51 @@ public:
     }
 
     void resetMonitor() {
-        monN = 0; monSteps = 0; measuredRatio = 1.0; stepUnit = 1; monAnom = 0;
-        tpsMismatch = false; tpsWarned = false; anomWarned = false;
+        monN = 0; monSteps = 0; monSimTime = 0.0; measuredRatio = 1.0;
+        tpsMismatch = false; tpsWarned = false;
     }
 
-    void evaluateTps() {
-        if (monN < 48) return;
-        measuredRatio = static_cast<double>(monSteps) / static_cast<double>(monN);
-        double nearest = std::max(1.0, std::round(measuredRatio));
-        stepUnit = static_cast<int>(nearest);
-        tpsMismatch = std::abs(measuredRatio - nearest) > 0.10 * nearest;
+    void evaluateTps(double fps) {
+        if (monN < 48 || monSimTime <= 0.0 || fps <= 0.0) return;
+        measuredRatio = static_cast<double>(monSteps) / (monSimTime * fps);
+        tpsMismatch = std::abs(measuredRatio - 1.0) > 0.08;
     }
 
+    // Jeden krok fizyki w trybie analizy. Inputy wstrzykuje processCommands (po ticku),
+    // wiec nie ma znaczenia, ile krokow zrobi pojedyncze update().
     static int stepOnce(GJBaseGameLayer* gl, double fps) {
         auto& d = get();
         float dt = static_cast<float>(1.0 / fps);
         int before = progressOf(gl);
         gl->update(dt);
         int adv = progressOf(gl) - before;
+        d.monSimTime += dt;
 
-        d.monN++;
-        d.monSteps += adv;
-        if (d.monN >= 48 && (d.monN % 16) == 0) d.evaluateTps();
-
-        for (int tries = 0; adv == 0 && tries < 4 && !d.tpsMismatch; ++tries) {
-            gl->update(dt * 0.01f);
+        for (int tries = 0; adv == 0 && tries < 6 && !d.tpsMismatch; ++tries) {
+            float small = dt * 0.01f;
+            gl->update(small);
+            d.monSimTime += small;
             adv = progressOf(gl) - before;
         }
 
-        if (d.monN > 64 && !d.tpsMismatch && adv != d.stepUnit) d.monAnom++;
+        d.monN++;
+        d.monSteps += adv;
+        if (d.monN >= 48 && (d.monN % 16) == 0) d.evaluateTps(fps);
         return adv;
+    }
+
+    // Monitor TPS przy normalnej grze (odtwarzanie makra w czasie rzeczywistym)
+    void trackPlaybackTps(double dt, int adv, double fps) {
+        if (dt <= 0.0 || dt > 0.25) return;
+        monSimTime += dt;
+        monSteps += adv;
+        if (monSimTime >= 3.0) {
+            double ratio = static_cast<double>(monSteps) / (monSimTime * fps);
+            measuredRatio = ratio;
+            tpsMismatch = std::abs(ratio - 1.0) > 0.12;
+            monSimTime = 0.0;
+            monSteps = 0;
+        }
     }
 
     void releaseAll(GJBaseGameLayer* gl) {
@@ -1021,10 +924,11 @@ public:
     }
 
     void resetState() {
-        acc = 0.0;
-        needBase = true;
         mf = 0;
         cursor = 0;
+        pbLastRel = -1;
+        haveBase = false;
+        baseProg = 0;
         lastRel = -1;
         deathHandled = false;
         completionHandled = false;
@@ -1048,21 +952,50 @@ public:
     void refreshHud() {
         auto& S = ModSettings::get();
         if (hud) {
-            hud->rebuildLayout(S.cbfEnabled);
+            hud->rebuildLayout();
             hud->updateMacroStatus(cursor, S.macro.actions.size(), S.autoPlayMacro);
         }
     }
 
-    void applyMacroInputs(GJBaseGameLayer* gl, int rel) {
+    // Wywolywane z processCommands tuz PRZED krokiem fizyki.
+    void beforeStep(GJBaseGameLayer* gl) {
+        auto pl = PlayLayer::get();
+        if (!pl || static_cast<GJBaseGameLayer*>(pl) != gl) return;
+        if (!gl->m_started || isDead(gl) || pl->m_hasCompletedLevel) return;
+
         auto& S = ModSettings::get();
+        if (raw) {
+            if (!trialActive) return;
+        } else {
+            if (!activeFor(pl) || S.isAnalysisScreenOpen || !S.autoPlayMacro || S.macro.empty()) return;
+        }
+
+        int prog = progressOf(gl);
+        if (!haveBase) { haveBase = true; baseProg = prog; }
+        int rel = prog - baseProg;
+        if (rel < 0) { baseProg = prog; rel = 0; }
+        lastRel = rel;
+
+        if (raw) {
+            while (schedCur < sched.size() && sched[schedCur].tick <= rel) {
+                const auto& ev = sched[schedCur];
+                analyzerOnEvent(gl, ev, false);
+                gl->handleButton(ev.down, ev.button, !ev.player2);
+                analyzerOnEvent(gl, ev, true);
+                ++schedCur;
+            }
+            return;
+        }
+
         auto& A = S.macro.actions;
         size_t cursorBefore = cursor;
 
-        if (rel < lastRel) {
+        if (rel < pbLastRel) {
             cursor = std::lower_bound(A.begin(), A.end(), rel,
                 [](const MacroAction& a, int f) { return a.frame < f; }) - A.begin();
+            cursorBefore = cursor;
         }
-        lastRel = rel;
+        pbLastRel = rel;
 
         while (cursor < A.size() && A[cursor].frame <= rel) {
             const auto& a = A[cursor];
@@ -1070,6 +1003,7 @@ public:
             onActionPlayed(gl, cursor);
             ++cursor;
         }
+        mf = rel + 1;
         if (hud && cursor != cursorBefore) hud->updateMacroStatus(cursor, A.size(), true);
     }
 
@@ -1080,13 +1014,13 @@ public:
         if (!ModSettings::isValidWindow(w)) return;
 
         if (hud) hud->registerAction(w);
-        playClickSound(w, S.cbfEnabled);
+        playClickSound(w);
         if (S.showWorldRings && worldOverlay) {
             if (gl->m_player1) {
-                spawnActionCircle(worldOverlay, gl->m_player1->getPosition(), w, S.cbfEnabled);
+                spawnActionCircle(worldOverlay, gl->m_player1->getPosition(), w);
             }
             if (gl->m_gameState.m_isDualMode && gl->m_player2) {
-                spawnActionCircle(worldOverlay, gl->m_player2->getPosition(), w, S.cbfEnabled);
+                spawnActionCircle(worldOverlay, gl->m_player2->getPosition(), w);
             }
         }
     }
@@ -1294,7 +1228,18 @@ inline OverlayNode::~OverlayNode() {
 }
 
 // ============================================================================
-// 7. ANALIZATOR OKIEN KLATEK (dokladnosc 0.05 frame = 1/20 klatki 240Hz)
+// 7. ANALIZATOR OKIEN KLATEK
+//
+//  Dla kazdej akcji k:
+//   1. Proba bazowa (bez przesuniecia): zapisuje stan graczy co tick, sprawdza
+//      czy akcje trzeba pominac (ship, puszczenia ktore nic nie zmieniaja).
+//   2. Przesuwa akcje o -1, -2, ... tickow, az proba nie przejdzie.
+//   3. Przesuwa akcje o +1, +2, ... tickow, az proba nie przejdzie.
+//   Okno = (ile przeszlo wczesniej) + (ile przeszlo pozniej) + 1 (oryginal).
+//
+//  Proba "przechodzi" gdy: poziom ukonczony, albo stan obu graczy zrownal sie
+//  z przejsciem bazowym (reszta makra jest wtedy identyczna), albo gracz
+//  przezyl horyzont kilku kolejnych akcji.
 // ============================================================================
 
 class AudioMute {
@@ -1324,18 +1269,67 @@ public:
     }
 };
 
+struct Snap {
+    bool valid = false;
+    float x[2] = {0.f, 0.f};
+    float y[2] = {0.f, 0.f};
+    float vy[2] = {0.f, 0.f};
+    uint32_t flags[2] = {0, 0};
+};
+
+static Snap takeSnap(PlayLayer* pl) {
+    Snap s;
+    s.valid = true;
+    PlayerObject* ps[2] = {pl->m_player1, pl->m_player2};
+    for (int i = 0; i < 2; ++i) {
+        PlayerObject* p = ps[i];
+        if (!p) continue;
+        s.x[i] = p->getPositionX();
+        s.y[i] = p->getPositionY();
+        s.vy[i] = static_cast<float>(p->m_yVelocity);
+        uint32_t f = 0;
+        if (p->m_isShip) f |= 1u << 0;
+        if (p->m_isBall) f |= 1u << 1;
+        if (p->m_isBird) f |= 1u << 2;
+        if (p->m_isDart) f |= 1u << 3;
+        if (p->m_isRobot) f |= 1u << 4;
+        if (p->m_isSpider) f |= 1u << 5;
+        if (p->m_isSwing) f |= 1u << 6;
+        if (p->m_isUpsideDown) f |= 1u << 7;
+        if (p->m_isOnGround) f |= 1u << 8;
+        if (p->m_isDashing) f |= 1u << 9;
+        s.flags[i] = f;
+    }
+    return s;
+}
+
+static bool snapsEqual(const Snap& a, const Snap& b) {
+    if (!a.valid || !b.valid) return false;
+    constexpr float kEps = 1e-3f;
+    for (int i = 0; i < 2; ++i) {
+        if (a.flags[i] != b.flags[i]) return false;
+        if (std::abs(a.x[i] - b.x[i]) > kEps) return false;
+        if (std::abs(a.y[i] - b.y[i]) > kEps) return false;
+        if (std::abs(a.vy[i] - b.vy[i]) > kEps) return false;
+    }
+    return true;
+}
+
 class Analyzer {
 public:
-    enum class Phase { Base, EarlyCoarse, EarlyFine, LateCoarse, LateFine };
+    enum class Phase { Base, Early, Late };
 
-    static constexpr int kSubDiv = 20;       // 1/20 frame'a = 0.05 frame
-    static constexpr double kSimFps = 240.0; // natywny zegar fizyki GD 2.2
+    static constexpr int kMaxWindow = 12;     // okna >= 12 klatek sa przycinane do 12
+    static constexpr int kLookActions = 6;    // horyzont: tyle kolejnych akcji po klikanej
+    static constexpr double kLookSeconds = 0.30;
 
-    std::vector<double> windows;
+    std::vector<double> windows;              // w klatkach 240Hz; -1 = pominiete / blad
     size_t k = 0, total = 0;
     bool finished = false;
     bool failed = false;
     std::string failMsg;
+    size_t skippedCount = 0;                  // ship / puszczenia bez znaczenia
+    size_t failedBaseCount = 0;               // makro umiera juz bez zadnego przesuniecia
     std::chrono::steady_clock::time_point t0;
 
     static Analyzer& get() {
@@ -1350,14 +1344,29 @@ public:
         finished = total == 0;
         failed = false;
         failMsg.clear();
+        skippedCount = 0;
+        failedBaseCount = 0;
         baseFailStreak = 0;
         anyBaseOk = false;
         trialRunning = false;
         tSkipped = false;
         tWasDashing[0] = tWasDashing[1] = false;
-        Driver::get().resetMonitor();
+        baseSnaps.clear();
+        auto& d = Driver::get();
+        d.resetMonitor();
+        d.sched.clear();
+        d.schedCur = 0;
+        d.trialActive = true;
         t0 = std::chrono::steady_clock::now();
         if (!finished) setupAction(m);
+    }
+
+    void end() {
+        auto& d = Driver::get();
+        d.trialActive = false;
+        d.sched.clear();
+        d.schedCur = 0;
+        d.raw = false;
     }
 
     void pump(PlayLayer* pl, const Macro& m, double budgetMs) {
@@ -1372,7 +1381,8 @@ public:
 
             if (Driver::get().tpsMismatch) {
                 failed = true;
-                failMsg = "Nieregularne tempo krokow gry. Sprawdz TPS bypass w MH = 240.";
+                failMsg = fmt::format("Gra liczy inna liczbe krokow niz makro ({} TPS). Ustaw TPS bypass w MH = {}.",
+                    static_cast<int>(std::round(m.fps)), static_cast<int>(std::round(m.fps)));
                 return;
             }
             if (msSince(start) >= budgetMs) return;
@@ -1387,57 +1397,49 @@ public:
         return elapsed / ratio * (1.0 - ratio);
     }
 
+    // Wywolywane przez Driver tuz przed / po wstrzyknieciu inputu w probie.
+    void onEvent(GJBaseGameLayer* gl, const SchedInput& ev, bool post) {
+        PlayerObject* p = ev.player2 ? gl->m_player2 : gl->m_player1;
+        int pIdx = ev.player2 ? 1 : 0;
+        if (!post) {
+            if (ev.button == 1 && ev.down) tWasDashing[pIdx] = false;
+            if (phase == Phase::Base && trialRunning && ev.origIdx == k) {
+                if (p && p->m_isShip) {
+                    tSkipped = true;                                   // ship: nie liczymy
+                } else if (!ev.down && !shouldAnalyzeRelease(p, ev, tWasDashing[pIdx])) {
+                    tSkipped = true;                                   // puszczenie bez znaczenia
+                }
+            }
+        } else {
+            if (ev.button == 1 && ev.down && p && p->m_isDashing) tWasDashing[pIdx] = true;
+        }
+    }
+
 private:
-    struct SimEvent {
-        int tick240 = 0;
-        int subStep = 0;    // 0..19 -> 0.00, 0.05, 0.10, ..., 0.95 klatki
-        size_t origIdx = 0;
-        int button = 1;
-        bool down = true;
-        bool player2 = false;
-    };
-
     Phase phase = Phase::Base;
-    int earlySub = 0, lateSub = 0;
-    int maxEarlySub = 0, maxLateSub = 0;
-    int searchPass = 0, searchLo = 0, searchHi = 0, searchCand = 0;
-
-    int64_t lowSub = 0, highSub = INT64_MAX;
-    int capTotalSub = 240; // 12.00 frame * 20 = 240 krokow po 0.05f
+    int early = 0, late = 0;          // ile przesuniec (w tickach) w danym kierunku jeszcze przechodzi
+    int maxEarly = 0, maxLate = 0;    // ograniczenia (sasiednie akcje tego samego przycisku, limit okna)
+    int cand = 0;                     // aktualnie testowane przesuniecie (>0)
+    int origTick = 0;
     int endTick = 0;
     int baseFailStreak = 0;
     bool anyBaseOk = false;
 
     bool trialRunning = false, trialOk = false, tSkipped = false;
     bool tWasDashing[2] = {false, false};
-    CCPoint pPosHist[2][3] = {};
-    double pVelHist[2][3] = {};
-    int pHistCount[2] = {0, 0};
-
-    std::vector<SimEvent> tEvents;
-    size_t tCur = 0;
-    int tMf = 0, tEnd = 0, tWait = 0;
+    int tWait = 0, tConv = 0, tDiffTick = 0, tEnd = 0;
+    std::vector<Snap> baseSnaps;
 
     static double msSince(std::chrono::steady_clock::time_point s) {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s).count();
     }
 
-    static int64_t actionToSubSteps(const MacroAction& a, double macroFps) {
-        double safeFps = macroFps > 0.0 ? macroFps : kSimFps;
-        double sub = (static_cast<double>(a.frame) / safeFps) * (kSimFps * kSubDiv);
-        return static_cast<int64_t>(std::llround(sub));
-    }
-
-    static bool shouldAnalyzeRelease(PlayLayer* pl, const SimEvent& ev, bool wasDashing) {
-        if (!pl) return true;
-        if (ev.button != 1) return true;
-
-        PlayerObject* p = ev.player2 ? pl->m_player2 : pl->m_player1;
+    static bool shouldAnalyzeRelease(PlayerObject* p, const SchedInput& ev, bool wasDashing) {
         if (!p) return true;
+        if (ev.button != 1) return true;            // platformer: lewo/prawo zawsze liczymy
 
-        if (p->m_isDart || p->m_isShip || p->m_isRobot) return true;
-
-        if (p->m_isDashing || wasDashing) return true;
+        if (p->m_isDart || p->m_isRobot) return true;   // wave i robot: puszczenie ma znaczenie
+        if (p->m_isDashing || wasDashing) return true;  // dash orby: puszczenie konczy dash
         if (p->m_touchingRings) {
             CCArrayExt<GameObject*> rings = p->m_touchingRings;
             for (auto* obj : rings) {
@@ -1445,47 +1447,41 @@ private:
                 if (obj->m_objectID == 1704 || obj->m_objectID == 1751) return true;
             }
         }
-
         return false;
     }
 
     void setupAction(const Macro& m) {
         const auto& A = m.actions;
         const auto& a = A[k];
-        int64_t curSub = actionToSubSteps(a, m.fps);
+        origTick = a.frame;
 
-        lowSub = 0;
-        highSub = INT64_MAX;
+        // Sasiednie akcje tego samego przycisku i gracza ograniczaja przesuniecie
+        int lo = 0;
+        int hi = origTick + (kMaxWindow - 1);
         for (size_t i = k; i > 0; --i) {
             if (A[i - 1].player2 == a.player2 && A[i - 1].button == a.button) {
-                lowSub = actionToSubSteps(A[i - 1], m.fps) + 1;
+                lo = A[i - 1].frame + 1;
                 break;
             }
         }
         for (size_t i = k + 1; i < A.size(); ++i) {
             if (A[i].player2 == a.player2 && A[i].button == a.button) {
-                highSub = actionToSubSteps(A[i], m.fps) - 1;
+                hi = std::min(hi, A[i].frame - 1);
                 break;
             }
         }
 
-        capTotalSub = 12 * kSubDiv; // 240 krokow po 0.05 = 12.00 frame
-        int curTick = static_cast<int>(curSub / kSubDiv);
-        int look = static_cast<int>(kSimFps * 0.6);
-        int nextTick = (k + 1 < A.size())
-            ? static_cast<int>(actionToSubSteps(A[k + 1], m.fps) / kSubDiv)
-            : curTick + static_cast<int>(kSimFps);
-        endTick = std::max(std::max(curTick, nextTick) + look, curTick + 14);
+        maxEarly = std::clamp(origTick - lo, 0, kMaxWindow - 1);
+        maxLate = std::clamp(hi - origTick, 0, kMaxWindow - 1);
 
-        int64_t boundEarly = std::min<int64_t>(curSub, curSub - lowSub);
-        maxEarlySub = static_cast<int>(std::clamp<int64_t>(boundEarly, 0, capTotalSub));
-
-        int64_t boundLate = (highSub == INT64_MAX) ? capTotalSub : (highSub - curSub);
-        maxLateSub = static_cast<int>(std::clamp<int64_t>(boundLate, 0, capTotalSub));
+        // Horyzont: kilka kolejnych akcji + chwila po nich
+        size_t lastIdx = std::min(A.size() - 1, k + static_cast<size_t>(kLookActions));
+        int look = static_cast<int>(std::lround(kLookSeconds * m.fps));
+        endTick = std::max(A[lastIdx].frame, origTick + kMaxWindow) + look;
 
         phase = Phase::Base;
-        earlySub = lateSub = 0;
-        searchPass = searchLo = searchHi = searchCand = 0;
+        early = late = 0;
+        cand = 0;
     }
 
     void nextAction(const Macro& m) {
@@ -1495,76 +1491,51 @@ private:
     }
 
     void finishAction(const Macro& m) {
-        int rawSpan = earlySub + lateSub;
-        if (rawSpan > capTotalSub) {
-            windows[k] = 13.0;
-        } else {
-            int totalSub = std::max(1, rawSpan);
-            windows[k] = static_cast<double>(totalSub) * 0.05;
-        }
+        int ticks = early + late + 1;               // wszystkie kolejne ticki, w ktorych klik przechodzi
+        ticks = std::min(ticks, kMaxWindow);
+        windows[k] = static_cast<double>(ticks) * 240.0 / m.fps;
         nextAction(m);
     }
 
-    void beginEarlySearch() {
-        earlySub = 0;
-        searchPass = 0;
-        if (maxEarlySub <= 0) {
-            beginLateSearch();
-        } else {
-            phase = Phase::EarlyCoarse;
-        }
+    void beginLate() {
+        late = 0;
+        phase = Phase::Late;
+        maxLate = std::min(maxLate, std::max(0, kMaxWindow - 1 - early));
     }
 
-    void beginLateSearch() {
-        lateSub = 0;
-        searchPass = 0;
-        int remCap = capTotalSub - earlySub;
-        maxLateSub = std::min(maxLateSub, std::max(0, remCap));
-        if (maxLateSub <= 0) {
-            phase = Phase::LateFine;
-            searchLo = 1;
-            searchHi = 0;
-        } else {
-            phase = Phase::LateCoarse;
-        }
-    }
-
-    void startTrial(PlayLayer* pl, const Macro& m, int shiftSub) {
+    void startTrial(PlayLayer* pl, const Macro& m, int shift) {
         const auto& A = m.actions;
-        tEvents.clear();
-        tEvents.reserve(A.size());
+        auto& d = Driver::get();
 
+        d.sched.clear();
+        d.sched.reserve(A.size());
         for (size_t i = 0; i < A.size(); ++i) {
-            int64_t sub = actionToSubSteps(A[i], m.fps);
-            if (i == k) sub = std::max<int64_t>(0, sub + shiftSub);
-
-            SimEvent ev;
-            ev.tick240 = static_cast<int>(sub / kSubDiv);
-            ev.subStep = static_cast<int>(sub % kSubDiv);
-            ev.origIdx = i;
-            ev.button = A[i].button;
-            ev.down = A[i].down;
-            ev.player2 = A[i].player2;
-            tEvents.push_back(ev);
+            SchedInput e;
+            e.tick = A[i].frame;
+            if (i == k) e.tick = std::max(0, e.tick + shift);
+            e.button = A[i].button;
+            e.down = A[i].down;
+            e.player2 = A[i].player2;
+            e.origIdx = i;
+            d.sched.push_back(e);
         }
+        std::stable_sort(d.sched.begin(), d.sched.end(),
+            [](const SchedInput& a, const SchedInput& b) { return a.tick < b.tick; });
+        d.schedCur = 0;
+        d.haveBase = false;
+        d.lastRel = -1;
 
-        std::stable_sort(tEvents.begin(), tEvents.end(),
-            [](const SimEvent& a, const SimEvent& b) {
-                if (a.tick240 != b.tick240) return a.tick240 < b.tick240;
-                return a.subStep < b.subStep;
-            });
-
-        tCur = 0;
-        tMf = 0;
         tWait = 0;
+        tConv = 0;
+        tDiffTick = origTick + std::max(0, shift);
         tEnd = endTick;
         trialRunning = true;
         trialOk = false;
         tSkipped = false;
         tWasDashing[0] = tWasDashing[1] = false;
-        pHistCount[0] = pHistCount[1] = 0;
+        if (phase == Phase::Base) baseSnaps.clear();
 
-        auto& d = Driver::get();
+        d.trialActive = true;
         d.raw = true;
         d.releaseAll(pl);
         pl->resetLevel();
@@ -1578,74 +1549,49 @@ private:
                     startTrial(pl, m, 0);
                     return;
 
-                case Phase::EarlyCoarse: {
-                    if (searchPass >= maxEarlySub) {
-                        earlySub = maxEarlySub;
-                        beginLateSearch();
-                        continue;
-                    }
-                    searchCand = std::min(searchPass + kSubDiv, maxEarlySub);
-                    startTrial(pl, m, -searchCand);
+                case Phase::Early:
+                    if (early >= maxEarly) { beginLate(); continue; }
+                    cand = early + 1;
+                    startTrial(pl, m, -cand);
                     return;
-                }
 
-                case Phase::EarlyFine: {
-                    if (searchLo > searchHi) {
-                        earlySub = searchPass;
-                        beginLateSearch();
-                        continue;
-                    }
-                    searchCand = searchLo + (searchHi - searchLo) / 2;
-                    startTrial(pl, m, -searchCand);
-                    return;
-                }
-
-                case Phase::LateCoarse: {
-                    if (searchPass >= maxLateSub) {
-                        lateSub = maxLateSub;
+                case Phase::Late:
+                    if (late >= maxLate) {
                         finishAction(m);
                         if (finished) return;
                         continue;
                     }
-                    searchCand = std::min(searchPass + kSubDiv, maxLateSub);
-                    startTrial(pl, m, searchCand);
+                    cand = late + 1;
+                    startTrial(pl, m, cand);
                     return;
-                }
-
-                case Phase::LateFine: {
-                    if (searchLo > searchHi) {
-                        lateSub = searchPass;
-                        finishAction(m);
-                        if (finished) return;
-                        continue;
-                    }
-                    searchCand = searchLo + (searchHi - searchLo) / 2;
-                    startTrial(pl, m, searchCand);
-                    return;
-                }
             }
         }
     }
 
     void onResult(bool ok, const Macro& m) {
+        trialRunning = false;
+
         if (tSkipped) {
             tSkipped = false;
             anyBaseOk = true;
             baseFailStreak = 0;
             windows[k] = -1.0;
-            trialRunning = false;
+            ++skippedCount;
             nextAction(m);
             return;
         }
+
         switch (phase) {
             case Phase::Base:
                 if (ok) {
                     anyBaseOk = true;
                     baseFailStreak = 0;
-                    beginEarlySearch();
+                    early = 0;
+                    phase = Phase::Early;
                 } else {
                     ++baseFailStreak;
-                    windows[k] = 0.0;
+                    ++failedBaseCount;
+                    windows[k] = -1.0;
                     if (!anyBaseOk && baseFailStreak >= 3) {
                         failed = true;
                         failMsg = "Makro nie przechodzi poziomu (zly poziom, FPS/TPS, tryb gry lub desync).";
@@ -1655,221 +1601,56 @@ private:
                 }
                 break;
 
-            case Phase::EarlyCoarse:
-                if (ok) {
-                    searchPass = searchCand;
-                    if (searchPass >= maxEarlySub) {
-                        earlySub = maxEarlySub;
-                        beginLateSearch();
-                    }
-                } else {
-                    searchLo = searchPass + 1;
-                    searchHi = searchCand - 1;
-                    phase = Phase::EarlyFine;
-                }
+            case Phase::Early:
+                if (ok) early = cand;
+                else beginLate();
                 break;
 
-            case Phase::EarlyFine:
-                if (ok) {
-                    searchPass = searchCand;
-                    searchLo = searchCand + 1;
-                } else {
-                    searchHi = searchCand - 1;
-                }
-                if (searchLo > searchHi) {
-                    earlySub = searchPass;
-                    beginLateSearch();
-                }
-                break;
-
-            case Phase::LateCoarse:
-                if (ok) {
-                    searchPass = searchCand;
-                    if (searchPass >= maxLateSub) {
-                        lateSub = maxLateSub;
-                        finishAction(m);
-                    }
-                } else {
-                    searchLo = searchPass + 1;
-                    searchHi = searchCand - 1;
-                    phase = Phase::LateFine;
-                }
-                break;
-
-            case Phase::LateFine:
-                if (ok) {
-                    searchPass = searchCand;
-                    searchLo = searchCand + 1;
-                } else {
-                    searchHi = searchCand - 1;
-                }
-                if (searchLo > searchHi) {
-                    lateSub = searchPass;
-                    finishAction(m);
-                }
+            case Phase::Late:
+                if (ok) late = cand;
+                else finishAction(m);
                 break;
         }
-        trialRunning = false;
     }
 
-    void recordPlayerState(PlayerObject* p, int idx) {
-        if (!p) return;
-        pPosHist[idx][2] = pPosHist[idx][1];
-        pPosHist[idx][1] = pPosHist[idx][0];
-        pPosHist[idx][0] = p->getPosition();
-
-        pVelHist[idx][2] = pVelHist[idx][1];
-        pVelHist[idx][1] = pVelHist[idx][0];
-        pVelHist[idx][0] = p->m_yVelocity;
-
-        pHistCount[idx]++;
-    }
-
+    // Zwraca true gdy proba sie zakonczyla (wynik w trialOk), false gdy skonczyl sie budzet czasu.
     bool runTrial(PlayLayer* pl, const Macro& m, double budgetMs) {
         auto& d = Driver::get();
         auto start = std::chrono::steady_clock::now();
         d.raw = true;
 
-        constexpr double kVelToPos = 60.0 / kSimFps; // 0.25 (jednostki predkosci GD = jednostki / (1/60s))
-
+        const float idleDt = static_cast<float>(1.0 / m.fps);
         bool done = false;
         int iter = 0;
         while (!done) {
             if (!pl->m_started) {
-                pl->update(static_cast<float>(1.0 / kSimFps));
+                pl->update(idleDt);
                 if (++tWait > 4000) { trialOk = false; done = true; }
             } else {
-                int rel = tMf;
+                Driver::stepOnce(pl, m.fps);
+                int rel = d.lastRel;
 
-                recordPlayerState(pl->m_player1, 0);
-                recordPlayerState(pl->m_player2, 1);
+                if (pl->m_player1 && pl->m_player1->m_isDashing) tWasDashing[0] = true;
+                if (pl->m_player2 && pl->m_player2->m_isDashing) tWasDashing[1] = true;
 
-                struct SubStepPost {
-                    bool active = false;
-                    double alpha = 0.0;
-                    CCPoint posStart = {0.f, 0.f};
-                    CCPoint posClick = {0.f, 0.f};
-                    double vyClick = 0.0;
-                    bool wasOnGround = false;
-                    bool isWave = false;
-                };
-                SubStepPost postFix[2];
-                bool hadPriorInputThisTick[2] = {false, false};
-                bool priorInputDown[2] = {false, false};
-
-                while (tCur < tEvents.size() && tEvents[tCur].tick240 <= rel) {
-                    const auto& ev = tEvents[tCur];
-                    int pIdx = ev.player2 ? 1 : 0;
-
-                    if (phase == Phase::Base && ev.origIdx == k && !ev.down) {
-                        if (!shouldAnalyzeRelease(pl, ev, tWasDashing[pIdx])) {
-                            tSkipped = true;
-                            trialOk = true;
-                            done = true;
-                            break;
-                        }
-                    }
-
-                    PlayerObject* p = ev.player2 ? pl->m_player2 : pl->m_player1;
-
-                    // Pozycjonowanie sub-tickowe w punkcie (x(alpha), y(alpha)) dla detekcji orbow/podloza
-                    if (ev.origIdx == k && ev.subStep > 0 && p && pHistCount[pIdx] >= 3 && !postFix[pIdx].active) {
-                        double alpha = static_cast<double>(ev.subStep) * 0.05;
-                        CCPoint pos0 = p->getPosition();
-                        double dxPrev = pPosHist[pIdx][0].x - pPosHist[pIdx][1].x;
-                        double dyPrev = pPosHist[pIdx][0].y - pPosHist[pIdx][1].y;
-                        double dyPrev2 = pPosHist[pIdx][1].y - pPosHist[pIdx][2].y;
-
-                        double dxPre = alpha * dxPrev;
-                        double dyPre = 0.0;
-
-                        if (p->m_isDart) {
-                            double slopeSpeed = std::abs(dyPrev) > 1e-4 ? std::abs(dyPrev) : std::abs(dxPrev);
-                            double dir = hadPriorInputThisTick[pIdx]
-                                ? (priorInputDown[pIdx] ? 1.0 : -1.0)
-                                : (dyPrev >= 0.0 ? 1.0 : -1.0);
-                            if (p->m_isUpsideDown) dir = -dir;
-                            dyPre = alpha * dir * slopeSpeed;
-                        } else if (hadPriorInputThisTick[pIdx]) {
-                            dyPre = alpha * p->m_yVelocity * kVelToPos;
+                if (tSkipped) { trialOk = true; done = true; }
+                else if (d.tpsMismatch) { trialOk = false; done = true; }
+                else if (Driver::isDead(pl)) { trialOk = false; done = true; }
+                else if (pl->m_hasCompletedLevel) { trialOk = true; done = true; }
+                else if (rel >= 0) {
+                    Snap s = takeSnap(pl);
+                    if (phase == Phase::Base) {
+                        if (static_cast<size_t>(rel) >= baseSnaps.size()) baseSnaps.resize(static_cast<size_t>(rel) + 1);
+                        baseSnaps[static_cast<size_t>(rel)] = s;
+                    } else if (rel > tDiffTick + 1 && static_cast<size_t>(rel) < baseSnaps.size()) {
+                        // Po ostatniej roznicy w inputach: jesli stan = stan bazowy, reszta przebiegu jest identyczna
+                        if (snapsEqual(s, baseSnaps[static_cast<size_t>(rel)])) {
+                            if (++tConv >= 2) { trialOk = true; done = true; }
                         } else {
-                            double ddy = dyPrev - dyPrev2;
-                            dyPre = alpha * dyPrev + 0.5 * alpha * (1.0 + alpha) * ddy;
-                            double dvyPrev = pVelHist[pIdx][0] - pVelHist[pIdx][1];
-                            p->m_yVelocity = pVelHist[pIdx][0] + alpha * dvyPrev;
-                        }
-
-                        postFix[pIdx].active = true;
-                        postFix[pIdx].alpha = alpha;
-                        postFix[pIdx].posStart = pos0;
-                        postFix[pIdx].wasOnGround = p->m_isOnGround;
-                        postFix[pIdx].isWave = p->m_isDart;
-
-                        p->setPosition({
-                            static_cast<float>(pos0.x + dxPre),
-                            static_cast<float>(pos0.y + dyPre)
-                        });
-                    }
-
-                    if (ev.button == 1 && ev.down) tWasDashing[pIdx] = false;
-                    pl->handleButton(ev.down, ev.button, !ev.player2);
-                    if (ev.button == 1 && ev.down && p && p->m_isDashing) {
-                        tWasDashing[pIdx] = true;
-                    }
-
-                    if (ev.origIdx != k && ev.button == 1) {
-                        hadPriorInputThisTick[pIdx] = true;
-                        priorInputDown[pIdx] = ev.down;
-                    }
-
-                    if (postFix[pIdx].active && ev.origIdx == k && p) {
-                        postFix[pIdx].posClick = p->getPosition();
-                        postFix[pIdx].vyClick = p->m_yVelocity;
-                        // Przywracamy X do posStart.x przed krokiem fizyki, aby stepOnce nie przesunal
-                        // gracza o (1 + alpha) klatki w przod (co powodowalo falszywe kolizje).
-                        p->setPositionX(postFix[pIdx].posStart.x);
-                    }
-
-                    ++tCur;
-                }
-
-                if (!done) {
-                    Driver::stepOnce(pl, kSimFps);
-                    ++tMf;
-
-                    // Przycinamy ruch pionowy po kliknieciu do pozostalej czesci (1 - alpha) klatki
-                    for (int pIdx = 0; pIdx < 2; ++pIdx) {
-                        if (!postFix[pIdx].active) continue;
-                        PlayerObject* p = (pIdx == 0) ? pl->m_player1 : pl->m_player2;
-                        if (!p || p->m_isDead) continue;
-
-                        CCPoint posAfter = p->getPosition();
-                        double dyPost = posAfter.y - postFix[pIdx].posClick.y;
-                        bool landed = !postFix[pIdx].wasOnGround && p->m_isOnGround;
-                        bool teleported = std::abs(dyPost) > 45.0;
-
-                        if (!landed && !teleported) {
-                            double alpha = postFix[pIdx].alpha;
-                            double rem = 1.0 - alpha;
-                            double dvyPost = p->m_yVelocity - postFix[pIdx].vyClick;
-                            double dyRem = postFix[pIdx].isWave
-                                ? (rem * dyPost)
-                                : (rem * dyPost - 0.5 * alpha * rem * dvyPost * kVelToPos);
-
-                            p->setPositionY(static_cast<float>(postFix[pIdx].posClick.y + dyRem));
-                            if (!postFix[pIdx].isWave) {
-                                p->m_yVelocity = postFix[pIdx].vyClick + rem * dvyPost;
-                            }
+                            tConv = 0;
                         }
                     }
-
-                    if (pl->m_player1 && pl->m_player1->m_isDashing) tWasDashing[0] = true;
-                    if (pl->m_player2 && pl->m_player2->m_isDashing) tWasDashing[1] = true;
-
-                    if (d.tpsMismatch) { trialOk = false; done = true; }
-                    else if (Driver::isDead(pl)) { trialOk = false; done = true; }
-                    else if (pl->m_hasCompletedLevel) { trialOk = true; done = true; }
-                    else if (tMf >= tEnd) { trialOk = true; done = true; }
+                    if (!done && rel >= tEnd) { trialOk = true; done = true; }
                 }
             }
 
@@ -1881,11 +1662,22 @@ private:
     }
 };
 
+static void analyzerOnEvent(GJBaseGameLayer* gl, const SchedInput& ev, bool post) {
+    Analyzer::get().onEvent(gl, ev, post);
+}
+
 // ============================================================================
 // 8. HOOKI GRY
 // ============================================================================
 
 class $modify(FWCBaseGameLayer, GJBaseGameLayer) {
+    // Tutaj wstrzykujemy inputy: dokladnie przed kazdym krokiem fizyki,
+    // niezaleznie od tego ile krokow zrobi jedno update().
+    void processCommands(float dt) {
+        Driver::get().beforeStep(this);
+        GJBaseGameLayer::processCommands(dt);
+    }
+
     void update(float dt) {
         auto& d = Driver::get();
         auto pl = PlayLayer::get();
@@ -1919,38 +1711,19 @@ class $modify(FWCBaseGameLayer, GJBaseGameLayer) {
             return;
         }
 
-        const double stepDt = 1.0 / S.macro.fps;
-        d.acc += std::min(static_cast<double>(dt), 0.1);
-
-        int guard = 0;
-        while (d.acc >= stepDt - 1e-9 && guard++ < 64) {
-            if (d.needBase) { d.mf = 0; d.needBase = false; }
-
-            d.applyMacroInputs(this, d.mf);
-
-            d.raw = true;
-            Driver::stepOnce(this, S.macro.fps);
-            d.raw = false;
-            d.mf++;
-
-            d.acc -= stepDt;
-
-            if (Driver::isDead(this) || pl->m_hasCompletedLevel) break;
-        }
+        int before = Driver::progressOf(this);
+        GJBaseGameLayer::update(dt);
+        int adv = Driver::progressOf(this) - before;
+        d.trackPlaybackTps(static_cast<double>(dt), adv, S.macro.fps);
 
         if (d.tpsMismatch && !d.tpsWarned) {
             d.tpsWarned = true;
             int macroTps = static_cast<int>(std::round(S.macro.fps));
             std::string msg = fmt::format(
-                "Nieregularne tempo krokow gry (x{:.2f} wzgledem makra {} FPS). Sprawdz TPS bypass w Mega Hack ({}) i wylacz mody zmieniajace fizyke.",
+                "Gra liczy inna liczbe krokow niz makro (x{:.2f} wzgledem {} TPS). Ustaw TPS bypass w Mega Hack na {} i wylacz mody zmieniajace fizyke.",
                 d.measuredRatio, macroTps, macroTps);
             if (d.hud) d.hud->setWarning("TPS?");
             Notification::create(msg, NotificationIcon::Warning, 6.f)->show();
-        }
-
-        if (d.monAnom >= 5 && !d.anomWarned) {
-            d.anomWarned = true;
-            if (d.hud) d.hud->setWarning(fmt::format("desync x{}", d.monAnom));
         }
     }
 };
@@ -1959,6 +1732,7 @@ class $modify(FWCPlayLayer, PlayLayer) {
     bool init(GJGameLevel* level, bool dontCreateObjects) {
         auto& d = Driver::get();
         d.raw = false;
+        d.trialActive = false;
         d.hud = nullptr;
         d.worldOverlay = nullptr;
         d.resetState();
@@ -1999,7 +1773,7 @@ class $modify(FWCPlayLayer, PlayLayer) {
 
         d.resetMonitor();
         d.resetState();
-        hud->rebuildLayout(S.cbfEnabled);
+        hud->rebuildLayout();
         hud->updateMacroStatus(0, S.macro.actions.size(), S.autoPlayMacro);
         return true;
     }
@@ -2023,6 +1797,7 @@ class $modify(FWCPlayLayer, PlayLayer) {
         d.hud = nullptr;
         d.worldOverlay = nullptr;
         d.raw = false;
+        d.trialActive = false;
         PlayLayer::onQuit();
     }
 };
@@ -2062,7 +1837,7 @@ public:
     ~FullScreenAnalysisLayer() override {
         AudioMute::get().restore();
         ModSettings::get().isAnalysisScreenOpen = false;
-        Driver::get().raw = false;
+        Analyzer::get().end();
     }
 
     void registerWithTouchDispatcher() override {
@@ -2101,7 +1876,7 @@ public:
         frame->setPosition({cx, cy});
         this->m_mainLayer->addChild(frame, 1);
 
-        m_titleLabel = CCLabelBMFont::create("Analiza klikow i puszczen (0.05f)...", "goldFont.fnt");
+        m_titleLabel = CCLabelBMFont::create("Analiza klikow i puszczen...", "goldFont.fnt");
         m_titleLabel->setScale(0.74f);
         m_titleLabel->setPosition({cx, cy + 84.f});
         this->m_mainLayer->addChild(m_titleLabel, 2);
@@ -2184,6 +1959,7 @@ public:
 
     void finishUI(bool ok, const std::string& msg) {
         AudioMute::get().restore();
+        Analyzer::get().end();
         m_isFinished = true;
         m_abortBtn->setVisible(false);
         m_exitBtn->setVisible(true);
@@ -2249,6 +2025,7 @@ public:
         if (!pl) {
             m_aborted = true;
             ModSettings::get().isAnalysisScreenOpen = false;
+            Analyzer::get().end();
             this->removeFromParent();
             return;
         }
@@ -2271,13 +2048,11 @@ public:
         updateProgressUI();
 
         if (az.failed) {
-            Driver::get().raw = false;
             finishUI(false, az.failMsg);
             return;
         }
 
         if (az.finished) {
-            Driver::get().raw = false;
             S.windows = az.windows;
 
             size_t valid = 0;
@@ -2286,15 +2061,8 @@ public:
             LevelCache::save(pl);
             Driver::get().refreshHud();
 
-            double avgMs = 0.0, avgFrames = 0.0;
-            size_t statCount = 0;
-            std::string summary;
-            if (S.cbfEnabled && S.computeCbfStats(avgMs, avgFrames, statCount)) {
-                summary = fmt::format("Gotowe! Wykryto {} timingow | CBF: {:.2f} frame ({:.1f}ms)",
-                    valid, avgFrames, avgMs);
-            } else {
-                summary = fmt::format("Gotowe! Wykryto {} timingow (kliki + puszczenia).", valid);
-            }
+            std::string summary = fmt::format("Gotowe! Policzono {} timingow | pominieto {} (ship/puszczenia) | bledne {}",
+                valid, az.skippedCount, az.failedBaseCount);
             finishUI(valid > 0, summary);
         }
     }
@@ -2358,9 +2126,9 @@ public:
         m_aborted = true;
         this->unscheduleUpdate();
         AudioMute::get().restore();
+        Analyzer::get().end();
         auto& S = ModSettings::get();
         S.isAnalysisScreenOpen = false;
-        Driver::get().raw = false;
 
         auto pl = PlayLayer::get();
         if (replay) { S.autoPlayMacro = true; S.save(); }
@@ -2393,7 +2161,6 @@ private:
     CCLabelBMFont* m_cacheInfoLabel = nullptr;
     CCLabelBMFont* m_keybindLabel = nullptr;
     CCLabelBMFont* m_statusLabel = nullptr;
-    CCMenuItemToggler* m_cbfToggle = nullptr;
     CCMenuItemToggler* m_autoPlayToggle = nullptr;
     CCMenuItemToggler* m_ringsToggle = nullptr;
     CCMenuItemToggler* m_soundToggle = nullptr;
@@ -2410,7 +2177,7 @@ public:
 
 protected:
     bool init() override {
-        if (!Popup::init(435.f, 345.f)) return false;
+        if (!Popup::init(435.f, 320.f)) return false;
 
         PlatformToolbox::showCursor();
         this->setTitle("Frame Window Counter");
@@ -2462,11 +2229,10 @@ protected:
             lbl->setPosition({58.f, winSize.height - y});
             m_mainLayer->addChild(lbl);
         };
-        addToggle(m_cbfToggle, menu_selector(ModPopup::onToggleCBF), S.cbfEnabled, 116.f, "Tryb CBF (dokladnosc 0.05f, trudnosc 0.00)");
-        addToggle(m_autoPlayToggle, menu_selector(ModPopup::onToggleAutoPlay), S.autoPlayMacro, 143.f, "Odtwarzaj makro automatycznie w grze");
-        addToggle(m_ringsToggle, menu_selector(ModPopup::onToggleRings), S.showWorldRings, 170.f, "Pokazuj koleczka przy klikach i puszczeniach");
-        addToggle(m_soundToggle, menu_selector(ModPopup::onToggleSounds), S.playClickSounds, 197.f, "Dzwieki przy kolkach framow");
-        addToggle(m_fixToggle, menu_selector(ModPopup::onToggleFix), S.autoFixDeaths, 224.f, "Auto-naprawa smierci (+1..+3 / -1..-3 klatki)");
+        addToggle(m_autoPlayToggle, menu_selector(ModPopup::onToggleAutoPlay), S.autoPlayMacro, 116.f, "Odtwarzaj makro automatycznie w grze");
+        addToggle(m_ringsToggle, menu_selector(ModPopup::onToggleRings), S.showWorldRings, 143.f, "Pokazuj koleczka przy klikach i puszczeniach");
+        addToggle(m_soundToggle, menu_selector(ModPopup::onToggleSounds), S.playClickSounds, 170.f, "Dzwieki przy kolkach framow");
+        addToggle(m_fixToggle, menu_selector(ModPopup::onToggleFix), S.autoFixDeaths, 197.f, "Auto-naprawa smierci (+1..+3 / -1..-3 klatki)");
 
         m_cacheInfoLabel = CCLabelBMFont::create("", "goldFont.fnt");
         m_cacheInfoLabel->setScale(0.40f);
@@ -2532,14 +2298,7 @@ protected:
         size_t savedValid = 0;
         if (auto pl = PlayLayer::get()) {
             if (LevelCache::has(pl, &savedValid)) {
-                double avgMs = 0.0, avgFrames = 0.0;
-                size_t statCount = 0;
-                if (S.cbfEnabled && S.computeCbfStats(avgMs, avgFrames, statCount)) {
-                    m_cacheInfoLabel->setString(fmt::format("Analiza: {} timingow | CBF: {:.2f} frame ({:.1f}ms)",
-                        savedValid, avgFrames, avgMs).c_str());
-                } else {
-                    m_cacheInfoLabel->setString(fmt::format("Zapisana analiza dla tego poziomu: {} timingow", savedValid).c_str());
-                }
+                m_cacheInfoLabel->setString(fmt::format("Zapisana analiza dla tego poziomu: {} timingow", savedValid).c_str());
                 m_cacheInfoLabel->setColor({120, 245, 145});
             } else {
                 m_cacheInfoLabel->setString("Brak zapisanej analizy dla tego poziomu");
@@ -2635,14 +2394,6 @@ protected:
                 self->updateLabels();
             }
         );
-    }
-
-    void onToggleCBF(CCObject*) {
-        auto& S = ModSettings::get();
-        S.cbfEnabled = !m_cbfToggle->isToggled();
-        S.save();
-        Driver::get().refreshHud();
-        updateLabels();
     }
 
     void onToggleAutoPlay(CCObject*) {
