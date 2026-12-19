@@ -889,9 +889,9 @@ public:
         d.monSimTime += dt;
 
         for (int tries = 0; adv == 0 && tries < 6 && !d.tpsMismatch; ++tries) {
-            float small = dt * 0.01f;
-            gl->update(small);
-            d.monSimTime += small;
+            float retryDt = dt * 0.01f;
+            gl->update(retryDt);
+            d.monSimTime += retryDt;
             adv = progressOf(gl) - before;
         }
 
@@ -1673,9 +1673,9 @@ static void analyzerOnEvent(GJBaseGameLayer* gl, const SchedInput& ev, bool post
 class $modify(FWCBaseGameLayer, GJBaseGameLayer) {
     // Tutaj wstrzykujemy inputy: dokladnie przed kazdym krokiem fizyki,
     // niezaleznie od tego ile krokow zrobi jedno update().
-    void processCommands(float dt) {
+    void processCommands(float dt, bool isHalfTick, bool isLastTick) {
         Driver::get().beforeStep(this);
-        GJBaseGameLayer::processCommands(dt);
+        GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
     }
 
     void update(float dt) {
